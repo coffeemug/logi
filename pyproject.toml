@@ -1,0 +1,19 @@
+[project]
+name = "logi"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Slava Akhmechet", email = "coffeemug@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "hidapi>=0.15.0",
+]
+
+[project.scripts]
+logi = "logi:main"
+
+[build-system]
+requires = ["uv_build>=0.12.19,<0.13.0"]
+build-backend = "uv_build"
