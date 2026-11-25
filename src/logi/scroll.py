@@ -210,14 +210,14 @@ class Scroller:
       muted   the glide is over (or was braked) but the wheel is still spinning
     """
 
-    def __init__(self, poster, screen, mm_per_count: float, accel: float,
+    def __init__(self, poster, screen, mm_per_count: float,
                  smooth: float, sign: int, verbose: bool = False,
                  cal: dict | None = None, friction: float = 600.0, drag: float = 1.5,
                  brake=None, brake_buffer: float = 0.35, balance: dict | None = None):
         self.poster, self.verbose = poster, verbose
         self.screen, self.mm_per_count = screen, mm_per_count
         self.points_per_mm = screen.points_per_mm()
-        self.accel, self.smooth, self.sign = accel, smooth, sign
+        self.smooth, self.sign = smooth, sign
         self.cal = cal
         self.friction = friction       # mm/s^2: constant deceleration of the glide
         self.drag = drag               # 1/s: extra deceleration per unit of speed
@@ -358,22 +358,17 @@ class Scroller:
         self.v_exp = abs(v)
         self.watch_from = now - WINDOW
         self.wheel_stopped = False
-        # Acceleration lives here only: the further past the flick threshold the
-        # release was, the more the glide is stretched.
         # Balance: in the direction the finger flicks more weakly, the release
-        # speed is scaled up and judged against the stronger direction's threshold,
-        # so a typical flick glides equally far either way.
-        gain, threshold = self.balance.get(self.dir, (1.0, self.cal[self.dir].threshold))
-        boost = max(1.0, abs(v) * gain / threshold) ** self.accel
-        self.glide_v = (self.sign * v * gain * self.mm_per_count * self.points_per_mm
-                        * boost)
+        # speed is scaled up so a typical flick glides equally far either way.
+        gain, _ = self.balance.get(self.dir, (1.0, None))
+        self.glide_v = self.sign * v * gain * self.mm_per_count * self.points_per_mm
         self.glide_begun = False
         self.mode = GLIDE
         start = abs(self.glide_v) / self.points_per_mm
         distance, duration = glide_forecast(start, self.friction, self.drag)
         self.log(f"released at {abs(v):.0f} counts/s: glide starts at {start:.0f} mm/s, "
-                 f"will travel {distance:.0f} mm in {duration:.2f} s (boost x{boost:.2f}"
-                 + (f", balance x{gain:.2f})" if gain != 1.0 else ")"))
+                 f"will travel {distance:.0f} mm in {duration:.2f} s"
+                 + (f" (balance x{gain:.2f})" if gain != 1.0 else ""))
 
     def end_glide(self) -> None:
         if self.mode != GLIDE:
@@ -688,7 +683,7 @@ def cmd_scroll(args) -> None:
                           "wheel stops" if braking else
                           "# wheel brake OFF: it needs the flick glide (see above)")
                 scroller = Scroller(poster, screen, travel / wheel.counts_per_rotation,
-                                    args.accel, args.smooth / 1000, sign,
+                                    args.smooth / 1000, sign,
                                     args.verbose, cal, args.friction, args.drag,
                                     wheel.brake if braking else None,
                                     args.brake_buffer / 1000, balance)
@@ -739,11 +734,6 @@ def add_parser(sub) -> None:
                    help="glide drag per second: extra slowing in proportion to speed "
                         "(deceleration = FRICTION + DRAG x speed), which shortens hard "
                         "flicks more than light ones; 0 = none (default %(default)s)")
-    g.add_argument("--accel", type=float, default=0.7,
-                   help="glide acceleration: a flick released at N times the calibrated "
-                        "flick threshold glides N^ACCEL times faster; 0 = none. Scrolling "
-                        "with a finger on the wheel is never accelerated "
-                        "(default %(default)s)")
     g.add_argument("--brake", action="store_true",
                    help="when a glide ends and the wheel is still spinning, engage the "
                         "ratchet to stop it, then return to free-spin")
