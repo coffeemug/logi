@@ -6,9 +6,10 @@
 3. Posts pixel-precise, phased ("continuous") scroll events, like a trackpad.
 
 A free-spinning wheel keeps turning long after a flick. Once calibrated
-(--calibrate), the controller recognizes the moment you let go, replaces the
-wheel's long spin with a short trackpad-style glide (momentum events), and
-ignores the wheel until you touch it again.
+(--calibrate), the controller recognizes the moment you let go and replaces
+the wheel's long spin with a glide (momentum events): the page carries on at
+the speed it had, slowed by simulated friction and drag until it stops. The
+wheel is ignored until you touch it again.
 """
 
 from __future__ import annotations
@@ -161,6 +162,42 @@ class PrintPoster:
         print(f"  scroll {pixels:+5d} px  {self.MOMENTUM[momentum] if momentum else self.NAMES[phase]}")
 
 
+# ---------------------------------------------------------------- glide physics
+
+def glide_step(speed: float, dt: float, friction: float, drag: float) -> tuple[float, float]:
+    """Advance a gliding page by dt seconds. Returns (new speed, distance moved).
+
+    The page is a sliding mass: deceleration = friction + drag * speed.
+    Friction (constant) brings it to a definite stop and makes light flicks
+    short; drag (proportional to speed) takes the excess off hard flicks.
+    Solved exactly, so the result doesn't depend on how often it is called.
+    Speed and friction share any one length unit; speed is not negative.
+    """
+    if drag <= 0:
+        if friction * dt >= speed:
+            return 0.0, (speed * speed / (2 * friction) if friction > 0 else speed * dt)
+        return speed - friction * dt, speed * dt - friction * dt * dt / 2
+    floor = friction / drag  # the speed at which friction and drag are equal
+    if friction > 0:
+        stop = math.log((speed + floor) / floor) / drag
+        dt = min(dt, stop)
+    decay = math.exp(-drag * dt)
+    moved = (speed + floor) * (1 - decay) / drag - floor * dt
+    return max(0.0, (speed + floor) * decay - floor), moved
+
+
+def glide_forecast(speed: float, friction: float, drag: float) -> tuple[float, float]:
+    """(distance, duration) of a whole glide from the given speed, to its end."""
+    end = GLIDE_STOP / 5.0  # the cutoff, in mm/s on a typical display
+    if speed <= end:
+        return 0.0, 0.0
+    if drag <= 0:
+        return (speed * speed - end * end) / (2 * friction), (speed - end) / friction
+    floor = friction / drag
+    duration = math.log((speed + floor) / (end + floor)) / drag
+    return (speed - end) / drag - floor * duration, duration
+
+
 # ---------------------------------------------------------------- wheel -> pixels
 
 class Scroller:
@@ -175,19 +212,15 @@ class Scroller:
 
     def __init__(self, poster, screen, mm_per_count: float, accel: float,
                  smooth: float, sign: int, verbose: bool = False,
-                 cal: dict | None = None, glide: float = 0.0, brake=None,
-                 brake_buffer: float = 0.35, balance: dict | None = None):
+                 cal: dict | None = None, friction: float = 600.0, drag: float = 1.5,
+                 brake=None, brake_buffer: float = 0.35, balance: dict | None = None):
         self.poster, self.verbose = poster, verbose
         self.screen, self.mm_per_count = screen, mm_per_count
         self.points_per_mm = screen.points_per_mm()
         self.accel, self.smooth, self.sign = accel, smooth, sign
-        self.cal = cal if glide > 0 else None
-        self.glide_tau = glide         # time constant for a typical flick or harder
-        self.glide_min = glide         # ...and for the lightest flick (set by the caller)
-        self.tau = glide               # time constant of the glide in progress
-        # Typical flick speed per direction: the median calibration flick.
-        self.typical = {d: calibrate.percentile(c.flick_peaks, 0.5) if c.flick_peaks
-                        else 2 * c.threshold for d, c in (self.cal or {}).items()}
+        self.cal = cal
+        self.friction = friction       # mm/s^2: constant deceleration of the glide
+        self.drag = drag               # 1/s: extra deceleration per unit of speed
         self.pending = 0.0     # pixels accepted but not yet emitted
         self.carry = 0.0       # sub-pixel remainder
         self.active = False    # inside a began..ended gesture
@@ -335,16 +368,11 @@ class Scroller:
         self.glide_v = (self.sign * v * gain * self.mm_per_count * self.points_per_mm
                         * boost)
         self.glide_begun = False
-        # Light flicks die away sooner: the time constant grows from glide_min at
-        # the flick threshold to the full value at a typical flick. The glide
-        # still starts at the wheel's speed, so there is no step in speed.
-        c = self.cal[self.dir]
-        span = max(self.typical[self.dir] - c.threshold, 1.0)
-        strength = min(1.0, max(0.0, (abs(v) - c.threshold) / span))
-        self.tau = self.glide_min + (self.glide_tau - self.glide_min) * strength
         self.mode = GLIDE
-        self.log(f"released at {abs(v):.0f} counts/s: glide starts at "
-                 f"{abs(self.glide_v) / self.points_per_mm:.0f} mm/s for {self.tau * 1000:.0f} ms (boost x{boost:.2f}"
+        start = abs(self.glide_v) / self.points_per_mm
+        distance, duration = glide_forecast(start, self.friction, self.drag)
+        self.log(f"released at {abs(v):.0f} counts/s: glide starts at {start:.0f} mm/s, "
+                 f"will travel {distance:.0f} mm in {duration:.2f} s (boost x{boost:.2f}"
                  + (f", balance x{gain:.2f})" if gain != 1.0 else ")"))
 
     def end_glide(self) -> None:
@@ -395,8 +423,10 @@ class Scroller:
             self.log("wheel stopped dead")
             self.end_glide()
         if self.mode == GLIDE:
-            self.glide_v *= math.exp(-dt / self.tau)
-            self.carry += self.glide_v * dt
+            speed, moved = glide_step(abs(self.glide_v), dt,
+                                      self.friction * self.points_per_mm, self.drag)
+            self.carry += math.copysign(moved, self.glide_v)
+            self.glide_v = math.copysign(speed, self.glide_v)
             pixels = int(self.carry)
             self.carry -= pixels
             if abs(self.glide_v) < GLIDE_STOP:
@@ -594,6 +624,9 @@ def cmd_scroll(args) -> None:
     if args.calibrate:
         cmd_calibrate(args)
         return
+    if args.friction < 0 or args.drag < 0 or args.friction + args.drag == 0:
+        sys.exit("--friction and --drag can't be negative, and at least one must be above "
+                 "zero, or a glide would never stop.")
     poster = PrintPoster() if args.dry_run else ScrollPoster()
     if not poster.allowed():
         sys.exit("Not allowed to post input events. Grant your terminal app Accessibility in "
@@ -632,18 +665,15 @@ def cmd_scroll(args) -> None:
                       f"around; ratio {args.ratio:g} -> one slow rotation scrolls "
                       f"{travel:.1f} mm ({travel * density:.0f} points on this display, "
                       f"{density:.2f} points/mm)")
-                cal = calibrate.load(wheel.counts_per_rotation) if args.glide > 0 else None
+                cal = calibrate.load(wheel.counts_per_rotation)
                 if cal:
                     print("# flick glide on (" + ", ".join(
                         f"{c.label} flicks above {c.threshold:.0f} counts/s"
                         for c in cal.values())
-                          + f"); glide time constant {min(args.glide_min, args.glide):g} ms "
-                          f"for the lightest flick, up to {args.glide:g} ms")
-                elif args.glide > 0:
+                          + f"); friction {args.friction:g} mm/s^2, drag {args.drag:g} /s")
+                else:
                     print("# flick glide OFF: not calibrated, so the wheel's own spin scrolls "
                           "the screen. Run `logi scroll --calibrate` once to enable it.")
-                else:
-                    print("# flick glide off (--glide 0)")
                 balance = calibrate.balance(cal, args.balance) if cal else {}
                 for d, (gain, _) in balance.items():
                     print(f"# balance: {cal[d].label} flicks glide {gain:.2f}x faster, to match "
@@ -659,10 +689,9 @@ def cmd_scroll(args) -> None:
                           "# wheel brake OFF: it needs the flick glide (see above)")
                 scroller = Scroller(poster, screen, travel / wheel.counts_per_rotation,
                                     args.accel, args.smooth / 1000, sign,
-                                    args.verbose, cal, args.glide / 1000,
+                                    args.verbose, cal, args.friction, args.drag,
                                     wheel.brake if braking else None,
                                     args.brake_buffer / 1000, balance)
-                scroller.glide_min = min(args.glide_min, args.glide) / 1000
                 if recording:
                     record({"start": time.monotonic(), "args": vars(args) | {"run": None},
                             "sign": sign, "mm_per_count": travel / wheel.counts_per_rotation,
@@ -702,14 +731,14 @@ def add_parser(sub) -> None:
                    help="gear ratio: mm scrolled on screen per mm of travel at the wheel's "
                         "rim; 1 = a full rotation scrolls one wheel circumference "
                         "(default %(default)s)")
-    g.add_argument("--glide", type=float, default=500.0,
-                   help="after a flick, how quickly the glide dies away: time constant in "
-                        "ms; 0 = no glide, the spinning wheel scrolls (default %(default)s)")
-    g.add_argument("--glide-min", type=float, default=100.0,
-                   help="glide time constant in ms for the lightest flick, so light "
-                        "flicks give short glides; it rises to --glide at your typical "
-                        "flick speed. Set equal to --glide for the same decay at every "
-                        "strength (default %(default)s)")
+    g.add_argument("--friction", type=float, default=600.0,
+                   help="glide friction in mm/s^2: after a flick the page loses this much "
+                        "speed every second, whatever its speed, until it stops. Higher = "
+                        "shorter glides and a more abrupt stop (default %(default)s)")
+    g.add_argument("--drag", type=float, default=1.5,
+                   help="glide drag per second: extra slowing in proportion to speed "
+                        "(deceleration = FRICTION + DRAG x speed), which shortens hard "
+                        "flicks more than light ones; 0 = none (default %(default)s)")
     g.add_argument("--accel", type=float, default=0.7,
                    help="glide acceleration: a flick released at N times the calibrated "
                         "flick threshold glides N^ACCEL times faster; 0 = none. Scrolling "
