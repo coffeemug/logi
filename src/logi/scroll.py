@@ -467,8 +467,9 @@ class Scroller:
 class Wheel:
     """Owns the mouse's wheel configuration for the lifetime of a connection."""
 
-    def __init__(self, dev: Device):
+    def __init__(self, dev: Device, ratchet: bool = False):
         self.dev = dev
+        self.ratchet = ratchet  # keep the wheel ratcheted instead of free-spinning
         self.hires_index = dev.get_feature(F_HIRES_WHEEL)[0]
         self.smart_index = dev.get_feature(F_SMARTSHIFT)[0]
         wireless = dev.get_feature(F_WIRELESS_STATUS)
@@ -485,7 +486,8 @@ class Wheel:
     def configure(self) -> None:
         d = self.dev
         self.braking = False
-        d.call(F_SMARTSHIFT, 1, bytes([FREESPIN, SMARTSHIFT_OFF, 0]))
+        d.call(F_SMARTSHIFT, 1, bytes([RATCHET if self.ratchet else FREESPIN,
+                                       SMARTSHIFT_OFF, 0]))
         d.call(F_HIRES_WHEEL, 2, bytes([(self.saved_mode & MODE_INVERT) | MODE_DIVERT | MODE_HIRES]))
 
     def brake(self, on: bool) -> None:
@@ -510,8 +512,10 @@ class Wheel:
             feat, event = r[2], r[3] >> 4
             if feat == self.hires_index and event == 0:
                 return int.from_bytes(r[5:7], "big", signed=True)
-            if feat == self.hires_index and event == 1 and r[4] & 1 and not self.braking:
-                print("ratchet re-engaged (mode button?); switching back to free-spin")
+            if (feat == self.hires_index and event == 1 and not self.braking
+                    and bool(r[4] & 1) != self.ratchet):
+                print("wheel mode changed (mode button?); switching back to "
+                      + ("ratchet" if self.ratchet else "free-spin"))
                 self.configure()
             elif feat == self.wireless_index:
                 print("mouse reconnected; re-applying wheel configuration")
@@ -648,7 +652,7 @@ def cmd_scroll(args) -> None:
                 time.sleep(1.0)
                 continue
             try:
-                wheel = Wheel(dev)
+                wheel = Wheel(dev, args.ratchet)
                 wheel.configure()
                 print(f"# {dev.name}: {wheel.describe()}")
                 print(f"# {wheel.multiplier} counts/notch x {wheel.ratchets} notches = "
@@ -660,8 +664,10 @@ def cmd_scroll(args) -> None:
                       f"around; ratio {args.ratio:g} -> one slow rotation scrolls "
                       f"{travel:.1f} mm ({travel * density:.0f} points on this display, "
                       f"{density:.2f} points/mm)")
-                cal = calibrate.load(wheel.counts_per_rotation)
-                if cal:
+                cal = None if args.no_glide else calibrate.load(wheel.counts_per_rotation)
+                if args.no_glide:
+                    print("# flick glide off (--no-glide): the page follows the wheel only")
+                elif cal:
                     print("# flick glide on (" + ", ".join(
                         f"{c.label} flicks above {c.threshold:.0f} counts/s"
                         for c in cal.values())
@@ -677,7 +683,7 @@ def cmd_scroll(args) -> None:
                              else "estimated from calibration") + ")")
                 if cal and not balance:
                     print("# balance: off")
-                braking = bool(args.brake and cal)
+                braking = bool(args.brake and cal and not args.ratchet)
                 if args.brake:
                     print("# wheel brake on: the ratchet engages when a glide ends, until the "
                           "wheel stops" if braking else
@@ -747,6 +753,12 @@ def add_parser(sub) -> None:
                    help="scroll opposite to the system's natural-scrolling setting")
 
     g = s.add_argument_group("system tuning and debugging")
+    g.add_argument("--no-glide", action="store_true",
+                   help="experiment: no flick glide at all; the page only ever follows "
+                        "the wheel, at the gear ratio")
+    g.add_argument("--ratchet", action="store_true",
+                   help="experiment: keep the wheel ratcheted (notched) instead of "
+                        "free-spinning; still read at full resolution")
     g.add_argument("--smooth", type=float, default=12.0,
                    help="output smoothing time constant in ms; 0 = off (default %(default)s)")
     g.add_argument("--brake-buffer", type=float, default=350.0,
