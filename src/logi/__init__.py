@@ -178,13 +178,21 @@ class Device:
         self.name = info.get("product_string") or "?"
         self._cache: dict[int, tuple[int, int, int]] = {}
 
+    def send(self, feat_index: int, fn: int, params: bytes = b"") -> int:
+        """Send one long HID++ 2.0 request without waiting for the reply.
+
+        Returns the function byte the reply will carry.
+        """
+        fn_byte = ((fn & 0x0F) << 4) | SW_ID
+        msg = bytes([REPORT_LONG, self.index, feat_index, fn_byte]) + bytes(params)
+        self.h.write(msg.ljust(LONG_LEN, b"\x00"))
+        return fn_byte
+
     def request(self, feat_index: int, fn: int, params: bytes = b"", timeout: float = 2.0) -> bytes:
         """Send one long HID++ 2.0 request, return the 16 reply parameter bytes."""
         if len(params) > 16:
             raise ValueError("at most 16 parameter bytes fit in a long report")
-        fn_byte = ((fn & 0x0F) << 4) | SW_ID
-        msg = bytes([REPORT_LONG, self.index, feat_index, fn_byte]) + bytes(params)
-        self.h.write(msg.ljust(LONG_LEN, b"\x00"))
+        fn_byte = self.send(feat_index, fn, params)
         deadline = time.monotonic() + timeout
         while (left := deadline - time.monotonic()) > 0:
             r = bytes(self.h.read(64, max(1, int(left * 1000))))
