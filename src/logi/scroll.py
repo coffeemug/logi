@@ -46,10 +46,10 @@ END_TIMEOUT = 0.10      # no wheel input for this long -> gesture ended
 
 SPEED_WINDOW = 0.15     # the wheel's speed is measured over about this long (seconds)
 BUNCH = 0.003           # reports closer together than this arrived as one radio packet
-FORCE_INTERVAL = 0.03   # shortest time between force changes sent to the mouse (seconds)
+COOLOFF_RANGE = (30, 1000)  # shortest and longest cooloff the slider and flag allow (ms)
 UP_COLOR, DOWN_COLOR = "#1a9850", "#c2185b"  # force-change arrows on the graph
+HELD_UP_COLOR, HELD_DOWN_COLOR = "#a9d9b8", "#e6a8c4"  # ones the cooloff held back
 PEAK_COLOR = "#6a3fb5"                        # peak-speed marks on the graph
-DEAD_ZONE_MAX = 2.0     # widest dead zone the slider and flag allow (rotations/s)
 GRAPH_SPEED = 12.0      # fastest wheel speed on the curve graph (rotations/s)
 MOVEMENT_GAP = 0.3      # silence this long separates one wheel movement from the next (seconds)
 MOVEMENT_MIN = 0.05     # a movement shorter than this many rotations isn't worth showing
@@ -350,29 +350,26 @@ def format_curve(points) -> str:
     return ",".join(f"{x:.2f}".rstrip("0").rstrip(".") + f":{y:.0f}" for x, y in points)
 
 
-def curve_step(points, speed: float, step: int, dead_zone: float) -> int:
-    """Which step of the curve applies at a wheel speed, given the step in use so far.
+def curve_force(points, speed: float) -> float:
+    """Force (percent) at a wheel speed: a step function through the points.
 
-    Step i is the force of points[i], from that point's speed up to the next
-    point's. Going up, a step takes over exactly at its speed. Coming down, it
-    is only left once the speed has fallen below its start by the dead zone (in
-    rotations/s): in between, the step in use stays. Otherwise a speed reading that
-    wobbles around a step's speed would flip the force on every wobble.
+    Each point sets the force from its own speed up to the next point's speed.
+    Below the first point the force is the first point's.
     """
-    step = min(step, len(points) - 1)  # the curve may have lost points since
-    while step + 1 < len(points) and speed >= points[step + 1][0]:
-        step += 1
-    while step > 0 and speed < points[step][0] - dead_zone:
-        step -= 1
-    return step
+    force = points[0][1]
+    for start, level in points:
+        if speed < start:
+            break
+        force = level
+    return force
 
 
 class Settings:
     """What can change while running. The UI writes, the controller reads."""
 
-    def __init__(self, curve, dead_zone: float = 0.4, settle: bool = True):
+    def __init__(self, curve, cooloff: float = 0.2, settle: bool = True):
         self.curve = list(curve)    # [(rotations/s, force %)], sorted; replaced whole, never edited
-        self.dead_zone = dead_zone  # rotations/s below a step's speed before the force drops back
+        self.cooloff = cooloff      # seconds after a force command before one the other way
         self.settle = settle        # absorb the wheel rocking into a notch when it stops
         self.peaks: list[float] = []  # peak speed of every movement since starting
         self.stats = Stats(1)       # written by the controller for the UI to show
@@ -441,14 +438,15 @@ class Stats:
         # the mouse), and that shouldn't wipe the figures of the last real movement.
         self.now_peak = self.now_rotations = 0.0
         self.began = self.last = 0.0
-        # Force commands sent to the mouse, as (speed then, force before, force asked for):
-        # those of the movement under way, and those of the movement on show.
-        self.now_changes: list[tuple[float, int, int]] = []
+        # Force changes, as (speed then, force before, force wanted, sent?): sent is False
+        # for one the cooloff held back. Those of the movement under way, and those of
+        # the movement on show.
+        self.now_changes: list[tuple[float, int, int, bool]] = []
         self.changes = self.now_changes
         self.now_id = self.shown_id = 0  # which movement each of those is
 
-    def force_changed(self, before: int, after: int) -> None:
-        self.now_changes.append((self.speed, before, after))
+    def force_changed(self, before: int, after: int, sent: bool = True) -> None:
+        self.now_changes.append((self.speed, before, after, sent))
 
     def update(self, counts: int | None, now: float) -> None:
         if counts:
@@ -514,18 +512,32 @@ def pump(wheel: Wheel, scroller: Scroller, verbose: bool, settings: Settings,
     """Read wheel notifications and emit scroll events until stopped or the device goes away."""
     settle = Settle(wheel.multiplier // 2)  # half a notch
     stats = settings.stats = Stats(wheel.counts_per_rotation, settings.peaks)
-    step = 0  # which step of the force curve is in use
+    heading = 0  # direction of the last force command: +1 raised, -1 lowered, 0 none yet
+    held = None  # the force the cooloff is holding back right now, if any
     while not stop.is_set():
         counts = raw = wheel.read(4 if scroller.busy else 100)
         now = time.monotonic()
         stats.update(raw, now)
         # The ratchet force follows the wheel's speed along the curve.
-        curve = settings.curve
-        step = curve_step(curve, stats.speed, step, settings.dead_zone)
-        want = settings.limit(curve[step][1])
-        if want != wheel.force and now - wheel.force_sent >= FORCE_INTERVAL:
+        # A change in the same direction as the last one goes out at once, so the
+        # force can climb or fall through several steps quickly. A change the other
+        # way has to wait until the cooloff since the last command is over, so a speed
+        # reading wobbling around a step can't flip the force back and forth; then,
+        # if the force still isn't what the curve says for the speed the wheel has
+        # by then, the command goes out.
+        want = settings.limit(curve_force(settings.curve, stats.speed))
+        direction = (want > wheel.force) - (want < wheel.force)
+        reversal = direction and heading and direction != heading
+        if not direction:
+            held = None
+        elif now - wheel.force_sent >= (settings.cooloff if reversal
+                                        else COOLOFF_RANGE[0] / 1000):
             stats.force_changed(wheel.force, want)
             wheel.set_force(want, now)
+            heading, held = direction, None
+        elif reversal and want != held:
+            held = want  # note each change the cooloff holds back, once
+            stats.force_changed(wheel.force, want, sent=False)
         settings.force = wheel.force
         if not settings.settle:
             settle.heading = settle.back = 0  # switched off: start afresh when it's back on
@@ -569,14 +581,14 @@ def on_term(signum, frame):
 def cmd_scroll(args) -> None:
     if args.ratio <= 0:
         sys.exit("--ratio must be above zero.")
-    if not 0 <= args.dead_zone <= DEAD_ZONE_MAX:
-        sys.exit(f"--dead-zone must be between 0 and {DEAD_ZONE_MAX}.")
+    if not COOLOFF_RANGE[0] <= args.cooloff <= COOLOFF_RANGE[1]:
+        sys.exit(f"--cooloff must be between {COOLOFF_RANGE[0]} and {COOLOFF_RANGE[1]}.")
     poster = PrintPoster() if args.dry_run else ScrollPoster()
     if not poster.allowed():
         sys.exit("Not allowed to post input events. Grant your terminal app Accessibility in "
                  "System Settings > Privacy & Security, restart it, and retry.")
     warn_options_plus()
-    settings = Settings(args.curve, args.dead_zone, not args.no_settle)
+    settings = Settings(args.curve, args.cooloff / 1000, not args.no_settle)
     stop = threading.Event()
     if args.ui:
         run_with_ui(args, poster, settings, stop)
@@ -671,16 +683,20 @@ class Panel:
             row=1, column=0, sticky="w")
         row = ttk.Frame(frame)
         row.grid(row=2, column=0, sticky="w", pady=(8, 0))
-        self.dead_zone = tk.DoubleVar(value=settings.dead_zone)
-        self.dead_zone_text = tk.StringVar()
-        ttk.Label(row, text="Dead zone").pack(side="left")
-        ttk.Scale(row, variable=self.dead_zone, from_=0, to=DEAD_ZONE_MAX, length=180,
-                  command=lambda _: self.changed()).pack(side="left", padx=10)
-        ttk.Label(row, textvariable=self.dead_zone_text, width=10).pack(side="left")
+        self.cooloff = tk.DoubleVar(value=settings.cooloff * 1000)
+        self.cooloff_text = tk.StringVar()
+        ttk.Label(row, text="Cooloff").pack(side="left")
+        ttk.Scale(row, variable=self.cooloff, from_=COOLOFF_RANGE[0], to=COOLOFF_RANGE[1],
+                  length=210, command=lambda _: self.changed()).pack(side="left", padx=10)
+        ttk.Label(row, textvariable=self.cooloff_text, width=8).pack(side="left")
         self.settle = tk.BooleanVar(value=settings.settle)
         ttk.Checkbutton(frame, text="Absorb the wheel settling into a notch",
                         variable=self.settle, command=self.changed).grid(
             row=3, column=0, sticky="w", pady=(8, 0))
+        self.on_top = tk.BooleanVar(value=True)
+        ttk.Checkbutton(frame, text="Keep this window on top",
+                        variable=self.on_top, command=self.changed).grid(
+            row=4, column=0, sticky="w")
         self.stats = tk.StringVar()
         ttk.Label(frame, textvariable=self.stats, foreground="gray", justify="left",
                   font="TkFixedFont").grid(row=5, column=0, sticky="w", pady=(10, 0))
@@ -691,12 +707,14 @@ class Panel:
         import tkinter as tk
         row = ttk.Frame(frame)
         row.grid(row=6, column=0, sticky="w", pady=(6, 0))
-        for mark, color, text in (("\u25b2", UP_COLOR, "force up"),
-                                  ("\u25bc", DOWN_COLOR, "force down"),
+        for mark, color, text in (("\u25b2", UP_COLOR, "up"), ("\u25bc", DOWN_COLOR, "down"),
+                                  ("\u25b3", HELD_UP_COLOR, ""),
+                                  ("\u25bd", HELD_DOWN_COLOR, "held back"),
                                   ("\u25cf", "#f0a030", "snapshots"),
-                                  ("\u25c6", PEAK_COLOR, "peak speeds")):
+                                  ("\u25c6", PEAK_COLOR, "peaks")):
             tk.Label(row, text=mark, foreground=color).pack(side="left")
-            ttk.Label(row, text=text, foreground="gray").pack(side="left", padx=(0, 8))
+            if text:
+                ttk.Label(row, text=text, foreground="gray").pack(side="left", padx=(0, 8))
 
     # -------------------------------------------------------- graph geometry
 
@@ -796,8 +814,9 @@ class Panel:
         s = self.settings
         s.curve = [tuple(p) for p in self.points]
         s.settle = self.settle.get()
-        s.dead_zone = round(self.dead_zone.get(), 2)
-        self.dead_zone_text.set(f"{s.dead_zone:.2f} rot/s")
+        s.cooloff = round(self.cooloff.get(), -1) / 1000  # steps of 10 ms
+        self.cooloff_text.set(f"{s.cooloff * 1000:.0f} ms")
+        self.root.attributes("-topmost", self.on_top.get())
         self.draw()
 
     # -------------------------------------------------------- drawing
@@ -818,12 +837,6 @@ class Panel:
                           font=("TkDefaultFont", 9))
         # Steps: level from each point to the next one's speed, then straight up or down.
         points = self.settings.curve
-        # Dead zones: just below each step, where the force keeps whichever level it had.
-        for speed, _ in points[1:]:
-            c.create_rectangle(self.x(max(speed - self.settings.dead_zone, 0)), self.T,
-                               self.x(speed), self.H - self.B, fill="#e3ecfb", outline="",
-                               tags="zone")
-        c.tag_lower("zone")  # behind the grid
         line = [self.x(0), self.y(points[0][1])]
         for (speed, force), after in zip(points, points[1:] + [(GRAPH_SPEED, None)]):
             line += [self.x(speed), self.y(force), self.x(after[0]), self.y(force)]
@@ -847,10 +860,14 @@ class Panel:
                           self.y(force) + 5, fill="white", outline="#2a6fdb", width=2)
         # Every force command sent in that movement: an arrow from the force before to
         # the force asked for, at the speed the wheel had then.
-        for speed, before, after in list(self.settings.stats.changes):
+        # Ones the cooloff held back are dashed and pale, and drawn underneath.
+        changes = list(self.settings.stats.changes)
+        for speed, before, after, sent in sorted(changes, key=lambda change: change[3]):
+            color = ((UP_COLOR if sent else HELD_UP_COLOR) if after > before
+                     else (DOWN_COLOR if sent else HELD_DOWN_COLOR))
             c.create_line(self.x(speed), self.y(before), self.x(speed), self.y(after),
-                          fill=UP_COLOR if after > before else DOWN_COLOR, width=2,
-                          arrow="last", arrowshape=(9, 11, 5))
+                          fill=color, width=2, arrow="last", arrowshape=(9, 11, 5),
+                          dash=() if sent else (4, 3))
         st, force = self.settings.stats, self.settings.force
         c.create_oval(self.x(st.speed) - 4, self.y(force) - 4, self.x(st.speed) + 4,
                       self.y(force) + 4, fill="#e8502a", outline="", tags="live")
@@ -867,13 +884,15 @@ class Panel:
         if st.speed > 0:
             self.trail.append((st.speed, force))
         self.draw()
-        changes = list(st.changes)
-        ups = sum(1 for _, before, after in changes if after > before)
+        changes = [change for change in st.changes if change[3]]
+        held = len(st.changes) - len(changes)
+        ups = sum(1 for _, before, after, _ in changes if after > before)
         self.stats.set(f"wheel speed    {st.speed:5.1f} rot/s   force {force:3d}%\n"
                        f"last movement  {st.peak:5.1f} rot/s peak\n"
                        f"               {st.rotations:5.2f} rotations in {st.seconds:.1f} s\n"
                        f"               {len(changes)} force changes "
-                       f"({ups} up, {len(changes) - ups} down)")
+                       f"({ups} up, {len(changes) - ups} down)\n"
+                       f"               {held} held back by the cooloff")
         self.root.after(33, self.poll)
 
     def run(self) -> None:
@@ -901,7 +920,7 @@ def run_with_ui(args, poster, settings: Settings, stop: threading.Event) -> None
         stop.set()
         worker.join()
     print(f"# last settings: --curve {format_curve(settings.curve)}"
-          + f" --dead-zone {settings.dead_zone:g}"
+          + f" --cooloff {settings.cooloff * 1000:g}"
           + ("" if settings.settle else " --no-settle"))
 
 
@@ -922,12 +941,14 @@ def add_parser(sub) -> None:
                         "2 to 4, and 5%% above. 0%% is free-spin. One pair is a constant "
                         "force "
                         "(default %(default)s)")
-    g.add_argument("--dead-zone", type=float, default=0.4, metavar="SPEED",
-                   help="the force steps up exactly where the curve says, but steps back "
-                        "down only once the speed is this many rotations per second below "
-                        "that point, so a "
-                        "wobbling speed reading can't flip it back and forth; 0 = off "
-                        "(default %(default)s)")
+    g.add_argument("--cooloff", type=float, default=200.0, metavar="MS",
+                   help="after the force is raised it can't be lowered for this many ms, "
+                        "and after it is lowered it can't be raised, so a speed reading "
+                        "wobbling around a step can't flip the force back and forth. "
+                        "Changes in the same direction aren't delayed. When the wait is "
+                        "over, the force is brought into line with the wheel's speed by "
+                        f"then ({COOLOFF_RANGE[0]} to {COOLOFF_RANGE[1]}, default "
+                        "%(default)s)")
     g.add_argument("--invert", action="store_true",
                    help="scroll opposite to the system's natural-scrolling setting")
     g.add_argument("--ui", action="store_true",
