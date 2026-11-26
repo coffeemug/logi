@@ -1,33 +1,31 @@
-"""Turn the MX Master 3S wheel into a trackpad-style scroller.
+"""Turn a Logitech MX mouse wheel into a trackpad-style scroller.
 
-1. Puts the wheel in free-spin, disables SmartShift auto-switching, and diverts
-   hi-res wheel reports to HID++ (so the OS never sees native wheel events).
+1. Puts the wheel in free-spin (or ratchet, at a chosen force), disables
+   SmartShift auto-switching, and diverts hi-res wheel reports to HID++ (so the
+   OS never sees native wheel events).
 2. Reads the raw HID++ wheel notifications.
 3. Posts pixel-precise, phased ("continuous") scroll events, like a trackpad.
 
-A free-spinning wheel keeps turning long after a flick. Once calibrated
-(--calibrate), the controller recognizes the moment you let go and replaces
-the wheel's long spin with a glide (momentum events): the page carries on at
-the speed it had, slowed by simulated friction and drag until it stops. The
-wheel is ignored until you touch it again.
+The page follows the wheel through a fixed gear ratio. There is no glide: when
+the wheel stops, the page stops.
+
+With --ui a small always-on-top window controls the ratchet force live.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import ctypes
 import ctypes.util
 import math
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 
-from . import calibrate
-from .calibrate import WINDOW, speed_between, steady_speed
-from . import (F_SMARTSHIFT, Device, HidppError, HidppTimeout, find_devices, hexs)
+from . import (F_SMARTSHIFT, F_SMARTSHIFT_ENH, Device, HidppError, HidppTimeout, find_devices)
 
 F_HIRES_WHEEL = 0x2121
 F_WIRELESS_STATUS = 0x1D4B
@@ -41,18 +39,9 @@ SMARTSHIFT_OFF = 0xFF  # auto-disengage threshold meaning "never switch"
 TICK = 1 / 120          # emit cadence while scrolling (seconds)
 END_TIMEOUT = 0.10      # no wheel input for this long -> gesture ended
 
-# Flick handling (speeds in counts/s)
-DIRECT, GLIDE, MUTED = "direct", "glide", "muted"
-MARGIN = 40             # absolute slack on every speed comparison
-WATCH = 0.1             # window for measuring the speed of a coasting wheel
-PUSH_TOL = 0.2          # a coasting wheel this much above its reference was pushed
-BRAKE_TOL = 0.4         # ...and this much below it is being braked by a finger
-REF_TAU = 0.1           # how quickly the coasting reference follows the measured speed
-BRAKE_MIN = 150         # below this expected speed, braking can't be told from stopping
-WHEEL_STOPPED = 0.15    # no reports for this long while coasting = wheel has stopped
-WAKE_COUNTS = 3         # counts needed to treat motion of a stopped/coasting wheel as input
-GLIDE_STOP = 20         # points/s at which the glide ends
-BRAKE_MAX = 1.5         # never hold the brake longer than this
+SPEED_WINDOW = 0.1      # wheel speed shown in the window is measured over this long (seconds)
+MOVEMENT_GAP = 0.3      # silence this long separates one wheel movement from the next (seconds)
+MOVEMENT_MIN = 0.05     # a movement shorter than this many rotations isn't worth showing
 
 
 # ---------------------------------------------------------------- event output
@@ -66,7 +55,6 @@ class ScrollPoster:
     FIELD_SCROLL_PHASE = 99
     FIELD_MOMENTUM_PHASE = 123
     PHASE_BEGAN, PHASE_CHANGED, PHASE_ENDED = 1, 2, 4
-    MOMENTUM_BEGIN, MOMENTUM_CONTINUE, MOMENTUM_END = 1, 2, 3
 
     def __init__(self):
         cg = ctypes.CDLL(ctypes.util.find_library("ApplicationServices"))
@@ -89,13 +77,13 @@ class ScrollPoster:
         """True if this process may post events (Accessibility permission)."""
         return self.cg.CGPreflightPostEventAccess() or self.cg.CGRequestPostEventAccess()
 
-    def post(self, pixels: int, phase: int, momentum: int = 0) -> None:
+    def post(self, pixels: int, phase: int) -> None:
         cg = self.cg
         ev = cg.CGEventCreateScrollWheelEvent2(None, self.UNIT_PIXEL, 1, pixels, 0, 0)
         if not ev:
             return
         cg.CGEventSetIntegerValueField(ev, self.FIELD_SCROLL_PHASE, phase)
-        cg.CGEventSetIntegerValueField(ev, self.FIELD_MOMENTUM_PHASE, momentum)
+        cg.CGEventSetIntegerValueField(ev, self.FIELD_MOMENTUM_PHASE, 0)
         # Carry held modifiers so cmd/ctrl/shift + scroll keep working.
         cg.CGEventSetFlags(ev, cg.CGEventSourceFlagsState(self.COMBINED_SESSION_STATE))
         cg.CGEventPost(self.HID_EVENT_TAP, ev)
@@ -153,295 +141,44 @@ class PrintPoster:
     """--dry-run stand-in: prints what would be posted."""
 
     NAMES = {1: "began", 2: "changed", 4: "ended"}
-    MOMENTUM = {1: "glide begin", 2: "glide", 3: "glide end"}
 
     def allowed(self) -> bool:
         return True
 
-    def post(self, pixels: int, phase: int, momentum: int = 0) -> None:
-        print(f"  scroll {pixels:+5d} px  {self.MOMENTUM[momentum] if momentum else self.NAMES[phase]}")
-
-
-# ---------------------------------------------------------------- glide physics
-
-def glide_step(speed: float, dt: float, friction: float, drag: float) -> tuple[float, float]:
-    """Advance a gliding page by dt seconds. Returns (new speed, distance moved).
-
-    The page is a sliding mass: deceleration = friction + drag * speed.
-    Friction (constant) brings it to a definite stop and makes light flicks
-    short; drag (proportional to speed) takes the excess off hard flicks.
-    Solved exactly, so the result doesn't depend on how often it is called.
-    Speed and friction share any one length unit; speed is not negative.
-    """
-    if drag <= 0:
-        if friction * dt >= speed:
-            return 0.0, (speed * speed / (2 * friction) if friction > 0 else speed * dt)
-        return speed - friction * dt, speed * dt - friction * dt * dt / 2
-    floor = friction / drag  # the speed at which friction and drag are equal
-    if friction > 0:
-        stop = math.log((speed + floor) / floor) / drag
-        dt = min(dt, stop)
-    decay = math.exp(-drag * dt)
-    moved = (speed + floor) * (1 - decay) / drag - floor * dt
-    return max(0.0, (speed + floor) * decay - floor), moved
-
-
-def glide_forecast(speed: float, friction: float, drag: float) -> tuple[float, float]:
-    """(distance, duration) of a whole glide from the given speed, to its end."""
-    end = GLIDE_STOP / 5.0  # the cutoff, in mm/s on a typical display
-    if speed <= end:
-        return 0.0, 0.0
-    if drag <= 0:
-        return (speed * speed - end * end) / (2 * friction), (speed - end) / friction
-    floor = friction / drag
-    duration = math.log((speed + floor) / (end + floor)) / drag
-    return (speed - end) / drag - floor * duration, duration
+    def post(self, pixels: int, phase: int) -> None:
+        print(f"  scroll {pixels:+5d} px  {self.NAMES[phase]}")
 
 
 # ---------------------------------------------------------------- wheel -> pixels
 
 class Scroller:
-    """Converts wheel counts into phased pixel scroll events.
+    """Converts wheel counts into phased pixel scroll events, through the gear."""
 
-    Modes:
-      direct  wheel counts scroll the screen (a finger is driving the wheel)
-      glide   a flick was released: a decaying software glide scrolls the screen,
-              the coasting wheel is only watched for new input
-      muted   the glide is over (or was braked) but the wheel is still spinning
-    """
-
-    def __init__(self, poster, screen, mm_per_count: float,
-                 smooth: float, sign: int, verbose: bool = False,
-                 cal: dict | None = None, friction: float = 600.0, drag: float = 1.5,
-                 brake=None, brake_buffer: float = 0.35, balance: dict | None = None):
-        self.poster, self.verbose = poster, verbose
+    def __init__(self, poster, screen, mm_per_count: float, smooth: float, sign: int):
+        self.poster = poster
         self.screen, self.mm_per_count = screen, mm_per_count
         self.points_per_mm = screen.points_per_mm()
         self.smooth, self.sign = smooth, sign
-        self.cal = cal
-        self.friction = friction       # mm/s^2: constant deceleration of the glide
-        self.drag = drag               # 1/s: extra deceleration per unit of speed
         self.pending = 0.0     # pixels accepted but not yet emitted
         self.carry = 0.0       # sub-pixel remainder
         self.active = False    # inside a began..ended gesture
         self.last_input = 0.0
         self.last_tick = 0.0
-        self.mode = DIRECT
-        self.samples: deque[tuple[float, int]] = deque()
-        self.gesture_start = 0.0
-        self.dir = 1               # raw count sign of the released flick
-        self.v_exp = 0.0           # reference speed of the coasting wheel (follows it)
-        self.wheel_stopped = False
-        self.glide_v = 0.0         # points/s, signed
-        self.glide_begun = False
-        self.brake = brake         # callable(bool): engage/release the ratchet as a brake
-        self.braking = False
-        self.brake_since = 0.0
-        self.brake_buffer = brake_buffer
-        self.balance = balance or {}   # {direction: (speed gain, threshold to judge by)}
-        self.record = None             # callable(dict): --record sink for decisions
-        self.watch_from = 0.0          # coasting speed is never measured before this
-        self.unjudged = False          # wheel reports have arrived since the last judge()
-        self.last_judged = 0.0
-        self.ignore_until = 0.0    # wheel input is dropped before this time
-        self.braked_counts = 0     # counts discarded while the brake was on
         self.t0 = time.monotonic()
 
     @property
     def busy(self) -> bool:
-        return self.active or self.pending != 0.0 or self.mode != DIRECT
-
-    def log(self, msg: str) -> None:
-        if self.record:
-            self.record({"t": time.monotonic(), "log": msg})
-        if self.verbose:
-            print(f"--- {time.monotonic() - self.t0:9.3f}  {msg}")
-
-    # ------------------------------------------------------------ wheel input
+        return self.active or self.pending != 0.0
 
     def wheel(self, counts: int, now: float) -> None:
-        if self.braking or now < self.ignore_until:
-            # From brake-on until a little after brake-off, whatever the wheel
-            # reports is the brake's doing, not a finger's: drop it.
-            self.braked_counts += counts
-            self.last_input = now
-            return
-        self.samples.append((now, counts))
-        while self.samples[0][0] < now - 0.5:
-            self.samples.popleft()
         self.last_input = now
-        self.unjudged = True
-        if self.mode != DIRECT:
-            return  # gliding or muted: the wheel is only watched (see judge)
-        if not self.active and self.pending == 0.0:
+        if not self.busy:
             # New gesture: the pointer may have moved to a display of another density.
             self.points_per_mm = self.screen.points_per_mm()
-            self.gesture_start = now
-        # A finger on the wheel is a plain gear: exactly the ratio, at any speed.
         self.pending += self.sign * counts * self.mm_per_count * self.points_per_mm
-
-    def judge(self, now: float) -> None:
-        """Decide what the wheel is doing. Called once a radio packet is complete.
-
-        Reports arrive in bunches; judging on the first report of a bunch would
-        see only part of the packet's movement and misread the speed.
-        """
-        if not self.unjudged or not self.cal:
-            return
-        self.unjudged = False
-        if self.mode == DIRECT:
-            self.check_release(now)
-        elif self.is_new_input(now):
-            self.to_direct(now)
-        self.last_judged = now
-
-    def check_release(self, now: float) -> None:
-        """A flick has been released once the wheel is fast and merely coasting."""
-        if now - self.gesture_start < 2 * WINDOW:
-            return
-        v1 = speed_between(self.samples, now - 2 * WINDOW, now - WINDOW)
-        v2 = speed_between(self.samples, now - WINDOW, now)
-        if v1 * v2 <= 0:
-            return
-        c = self.cal[1 if v2 > 0 else -1]
-        a1, a2 = abs(v1), abs(v2)
-        if a2 < c.threshold:
-            return
-        coasting = a1 - c.decel(a1) * WINDOW
-        if abs(a2 - coasting) <= c.tol * a1 + MARGIN:
-            self.start_glide(v2, now)
-
-    def is_new_input(self, now: float) -> bool:
-        """While gliding/muted: is a finger moving the wheel, or is it just coasting?"""
-        if self.wheel_stopped:
-            if abs(sum(n for t, n in self.samples if t > now - 0.1)) < WAKE_COUNTS:
-                return False
-            self.log("stopped wheel moved")
-            return True
-        if -self.dir * sum(n for t, n in self.samples if t > now - WINDOW) >= WAKE_COUNTS:
-            self.log("wheel reversed")
-            return True
-        # No window reaches back before the release, where the wheel was still
-        # being pushed up to speed.
-        if now - self.watch_from < WATCH:
-            return False
-        v = self.dir * steady_speed(self.samples, now - WATCH, now)
-        # A free wheel only ever slows down. The reference follows the measured
-        # speed, so only a finger can put the wheel clearly above it.
-        if v > self.v_exp * (1 + PUSH_TOL) + MARGIN:
-            self.log(f"wheel pushed ({self.v_exp:.0f} -> {v:.0f} counts/s)")
-            return True
-        if self.v_exp > BRAKE_MIN and v < self.v_exp * (1 - BRAKE_TOL) - MARGIN:
-            if self.mode == GLIDE:
-                self.log(f"braked ({self.v_exp:.0f} -> {v:.0f} counts/s)")
-            self.end_glide()
-            self.v_exp = max(v, 0.0)
-        else:
-            # Follow the wheel down promptly, but barely up: if the reference rose
-            # with the wheel, a push would drag it along and never stand out.
-            tau = REF_TAU if v < self.v_exp else 10 * REF_TAU
-            dt = min(now - self.last_judged, 0.1)
-            self.v_exp += (v - self.v_exp) * (1 - math.exp(-dt / tau))
-        return False
-
-    # ------------------------------------------------------------ mode changes
-
-    def start_glide(self, v: float, now: float) -> None:
-        if self.active:
-            self.poster.post(0, ScrollPoster.PHASE_ENDED)
-        self.active = False
-        # The smoothing buffer holds the distance the output lags behind the wheel.
-        # The glide already continues at the wheel's full speed, so adding that
-        # backlog on top would be a visible jump: drop it.
-        self.pending = self.carry = 0.0
-        self.dir = 1 if v > 0 else -1
-        self.v_exp = abs(v)
-        self.watch_from = now - WINDOW
-        self.wheel_stopped = False
-        # Balance: in the direction the finger flicks more weakly, the release
-        # speed is scaled up so a typical flick glides equally far either way.
-        gain, _ = self.balance.get(self.dir, (1.0, None))
-        self.glide_v = self.sign * v * gain * self.mm_per_count * self.points_per_mm
-        self.glide_begun = False
-        self.mode = GLIDE
-        start = abs(self.glide_v) / self.points_per_mm
-        distance, duration = glide_forecast(start, self.friction, self.drag)
-        self.log(f"released at {abs(v):.0f} counts/s: glide starts at {start:.0f} mm/s, "
-                 f"will travel {distance:.0f} mm in {duration:.2f} s"
-                 + (f" (balance x{gain:.2f})" if gain != 1.0 else ""))
-
-    def end_glide(self) -> None:
-        if self.mode != GLIDE:
-            return
-        if self.glide_begun:
-            self.poster.post(0, 0, ScrollPoster.MOMENTUM_END)
-        self.mode = MUTED
-        self.pending = self.carry = 0.0
-        self.log("glide ended")
-
-    def set_brake(self, on: bool, now: float) -> None:
-        if self.brake and self.braking != on:
-            self.braking = on
-            self.log("brake on (ratchet engaged)" if on else "brake off (free-spin)")
-            self.brake(on)
-            # The call to the mouse takes a while and drops wheel reports meanwhile,
-            # so restart every clock from when it returned.
-            done = time.monotonic()
-            self.log(f"  (mouse took {(done - now) * 1000:.0f} ms to switch)")
-            self.last_input = self.last_tick = done
-            if on:
-                self.brake_since = done
-                self.braked_counts = 0
-            else:
-                self.log(f"  (dropped {self.braked_counts:+d} counts while braking)")
-                self.ignore_until = done + self.brake_buffer
-                self.samples.clear()
-
-    def to_direct(self, now: float) -> None:
-        self.end_glide()
-        self.mode = DIRECT
-        self.active = False
-        self.wheel_stopped = False
-        self.pending = self.carry = 0.0
-
-    # ------------------------------------------------------------ output
 
     def tick(self, now: float) -> None:
         dt, self.last_tick = min(now - self.last_tick, 0.1), now
-        if self.mode == DIRECT:
-            self.tick_direct(now, dt)
-            return
-        silence = now - self.last_input
-        if silence > WHEEL_STOPPED:
-            self.wheel_stopped, self.v_exp = True, 0.0
-        elif self.mode == GLIDE and silence > 0.08 and self.v_exp > BRAKE_MIN:
-            self.log("wheel stopped dead")
-            self.end_glide()
-        if self.mode == GLIDE:
-            speed, moved = glide_step(abs(self.glide_v), dt,
-                                      self.friction * self.points_per_mm, self.drag)
-            self.carry += math.copysign(moved, self.glide_v)
-            self.glide_v = math.copysign(speed, self.glide_v)
-            pixels = int(self.carry)
-            self.carry -= pixels
-            if abs(self.glide_v) < GLIDE_STOP:
-                self.end_glide()
-                if not self.wheel_stopped:
-                    self.set_brake(True, now)  # the glide is over but the wheel still spins
-            elif pixels or not self.glide_begun:
-                P = ScrollPoster
-                self.poster.post(pixels, 0, P.MOMENTUM_CONTINUE if self.glide_begun
-                                 else P.MOMENTUM_BEGIN)
-                self.glide_begun = True
-        if self.mode == MUTED and self.wheel_stopped:
-            self.mode = DIRECT
-            self.log("wheel at rest")
-            self.set_brake(False, now)
-        elif self.braking and now - self.brake_since > BRAKE_MAX:
-            self.log("brake timed out")
-            self.set_brake(False, now)
-
-    def tick_direct(self, now: float, dt: float) -> None:
         idle = now - self.last_input > END_TIMEOUT
         if self.smooth > 0 and not idle:
             out = self.pending * (1 - math.exp(-dt / self.smooth))
@@ -467,11 +204,22 @@ class Scroller:
 class Wheel:
     """Owns the mouse's wheel configuration for the lifetime of a connection."""
 
-    def __init__(self, dev: Device, ratchet: bool = False):
+    def __init__(self, dev: Device, force: int = 0):
         self.dev = dev
-        self.ratchet = ratchet  # keep the wheel ratcheted instead of free-spinning
+        self.force = force  # ratchet force in percent; 0 = free-spin
         self.hires_index = dev.get_feature(F_HIRES_WHEEL)[0]
-        self.smart_index = dev.get_feature(F_SMARTSHIFT)[0]
+        # Older mice (MX Master 3S) have SmartShift, with get = fn 0 and set = fn 1. Newer
+        # ones (MX Master 4, MX Anywhere 3S) have SmartShift Enhanced, where fn 0 is
+        # capabilities and get/set move up one.
+        if dev.get_feature(F_SMARTSHIFT):
+            self.smart, self.smart_get, self.smart_set = F_SMARTSHIFT, 0, 1
+        elif dev.get_feature(F_SMARTSHIFT_ENH):
+            self.smart, self.smart_get, self.smart_set = F_SMARTSHIFT_ENH, 1, 2
+        else:
+            raise SystemExit(f"{dev.name}: no SmartShift feature; can't control the ratchet")
+        self.smart_index = dev.get_feature(self.smart)[0]
+        # Only SmartShift Enhanced can set the ratchet force, and only if the mouse says so.
+        self.tunable = self.smart == F_SMARTSHIFT_ENH and bool(dev.call(self.smart, 0)[0] & 1)
         wireless = dev.get_feature(F_WIRELESS_STATUS)
         self.wireless_index = wireless[0] if wireless else None
         caps = dev.call(F_HIRES_WHEEL, 0)
@@ -480,26 +228,34 @@ class Wheel:
         self.diameter_mm = caps[3] or 24  # 0 = not reported; 24 is the MX Master 3S wheel
         self.circumference_mm = math.pi * self.diameter_mm
         self.saved_mode = dev.call(F_HIRES_WHEEL, 1)[0]
-        self.saved_smart = bytes(dev.call(F_SMARTSHIFT, 0)[:2])
-        self.braking = False
+        self.saved_smart = bytes(dev.call(self.smart, self.smart_get)[:3])
 
     def configure(self) -> None:
         d = self.dev
-        self.braking = False
-        d.call(F_SMARTSHIFT, 1, bytes([RATCHET if self.ratchet else FREESPIN,
-                                       SMARTSHIFT_OFF, 0]))
+        self.set_mode()
         d.call(F_HIRES_WHEEL, 2, bytes([(self.saved_mode & MODE_INVERT) | MODE_DIVERT | MODE_HIRES]))
 
-    def brake(self, on: bool) -> None:
-        """Engage the ratchet to stop a spinning wheel, or go back to free-spin."""
-        self.braking = on
-        self.dev.call(F_SMARTSHIFT, 1, bytes([RATCHET if on else FREESPIN, SMARTSHIFT_OFF, 0]))
+    @property
+    def ratchet(self) -> bool:
+        return self.force > 0
+
+    def set_mode(self) -> None:
+        # The third byte is the force where the mouse can set it; 0 leaves it alone.
+        self.dev.call(self.smart, self.smart_set,
+                      bytes([RATCHET if self.ratchet else FREESPIN, SMARTSHIFT_OFF,
+                             self.force if self.tunable else 0]))
+
+    def set_force(self, force: int) -> None:
+        """0 = free-spin; 1 to 100 = ratchet on at that force."""
+        self.force = force
+        self.set_mode()
 
     def describe(self) -> str:
         d = self.dev
-        smart, mode = d.call(F_SMARTSHIFT, 0), d.call(F_HIRES_WHEEL, 1)[0]
+        smart, mode = d.call(self.smart, self.smart_get), d.call(F_HIRES_WHEEL, 1)[0]
         return (f"wheel={'free-spin' if smart[0] == FREESPIN else 'RATCHET'} "
                 f"smartshift={'off' if smart[1] == SMARTSHIFT_OFF else f'threshold {smart[1]}'} "
+                + (f"force={smart[2]}% " if self.tunable else "") +
                 f"reports={'HID++ (diverted)' if mode & MODE_DIVERT else 'native HID'} "
                 f"resolution={'high' if mode & MODE_HIRES else 'low'}")
 
@@ -512,8 +268,7 @@ class Wheel:
             feat, event = r[2], r[3] >> 4
             if feat == self.hires_index and event == 0:
                 return int.from_bytes(r[5:7], "big", signed=True)
-            if (feat == self.hires_index and event == 1 and not self.braking
-                    and bool(r[4] & 1) != self.ratchet):
+            if feat == self.hires_index and event == 1 and bool(r[4] & 1) != self.ratchet:
                 print("wheel mode changed (mode button?); switching back to "
                       + ("ratchet" if self.ratchet else "free-spin"))
                 self.configure()
@@ -531,7 +286,8 @@ class Wheel:
         if mode & MODE_DIVERT:
             mode &= MODE_INVERT
         d.call(F_HIRES_WHEEL, 2, bytes([mode]))
-        d.call(F_SMARTSHIFT, 1, bytes([self.saved_smart[0], self.saved_smart[1], 0]))
+        d.call(self.smart, self.smart_set, bytes([self.saved_smart[0], self.saved_smart[1],
+                                                  self.saved_smart[2] if self.tunable else 0]))
 
 
 def options_plus_running() -> bool:
@@ -555,22 +311,105 @@ def connect(match: str) -> Device | None:
 
 # ---------------------------------------------------------------- main loop
 
-def pump(wheel: Wheel, scroller: Scroller, verbose: bool) -> None:
-    """Read wheel notifications and emit scroll events until the device goes away."""
-    while True:
-        counts = wheel.read(4 if scroller.busy else 500)
-        now = time.monotonic()
+class Settings:
+    """What can change while running. The UI writes, the controller reads."""
+
+    def __init__(self, force: int, settle: bool = True):
+        self.force = force    # ratchet force in percent; 0 = free-spin
+        self.settle = settle  # absorb the wheel rocking into a notch when it stops
+        self.stats = Stats(1)  # written by the controller for the UI to show
+
+
+class Stats:
+    """Figures about the wheel's movement, for the window. Speeds in rotations/s."""
+
+    def __init__(self, counts_per_rotation: int):
+        self.counts_per_rotation = counts_per_rotation
+        self.recent: deque[tuple[float, int]] = deque()  # (time, counts) within the window
+        self.speed = 0.0      # now
+        # The movement on show: its fastest speed, distance and duration.
+        self.peak = self.rotations = self.seconds = 0.0
+        # The movement under way. It goes on show only once it is long enough: a
+        # resting wheel now and then reports a count or two (settling, a nudge of
+        # the mouse), and that shouldn't wipe the figures of the last real movement.
+        self.now_peak = self.now_rotations = 0.0
+        self.began = self.last = 0.0
+
+    def update(self, counts: int | None, now: float) -> None:
         if counts:
-            if scroller.record:
-                scroller.record({"t": now, "c": counts})
-            if verbose:
-                print(f"    {now - scroller.t0:9.3f}  wheel {counts:+4d}  [{scroller.mode}"
-                      f"{', braking' if scroller.braking else ''}]")
+            if now - self.last > MOVEMENT_GAP:  # a new movement
+                self.began, self.now_peak, self.now_rotations = now, 0.0, 0.0
+            self.last = now
+            self.now_rotations += abs(counts) / self.counts_per_rotation
+            self.recent.append((now, counts))
+        while self.recent and self.recent[0][0] <= now - SPEED_WINDOW:
+            self.recent.popleft()
+        self.speed = (abs(sum(c for _, c in self.recent)) / SPEED_WINDOW
+                      / self.counts_per_rotation)
+        if now - self.last <= MOVEMENT_GAP:
+            self.now_peak = max(self.now_peak, self.speed)
+            if self.now_rotations >= MOVEMENT_MIN:
+                self.peak, self.rotations = self.now_peak, self.now_rotations
+                self.seconds = self.last - self.began
+
+
+class Settle:
+    """Swallows the wheel rocking into a notch when it stops.
+
+    A ratcheted wheel doesn't stop where it's left: the magnet pulls it into the
+    nearest notch, often backwards, and it can rock once or twice on the way. That
+    is real movement, and passed on it makes the page twitch back and forth.
+
+    This works like slack in a gear train: after the wheel reverses, movement is
+    absorbed until it has gone `slack` counts the new way, and movement back in
+    the original direction first takes up whatever slack was used. Rocking within
+    half a notch therefore moves nothing, while a real reversal loses only that
+    half notch once.
+    """
+
+    def __init__(self, slack: int):
+        self.slack = slack  # counts of reversal that are absorbed
+        self.heading = 0    # direction the wheel was last really going
+        self.back = 0       # counts the wheel now sits behind its furthest point
+
+    def feed(self, counts: int) -> int:
+        direction = 1 if counts > 0 else -1
+        if self.heading == 0:
+            self.heading = direction
+        if direction == self.heading:
+            taken = min(self.back, abs(counts))
+            self.back -= taken
+            return direction * (abs(counts) - taken)
+        self.back += abs(counts)
+        if self.back <= self.slack:
+            return 0
+        moved = self.back - self.slack  # a real reversal: pass on what's beyond the slack
+        self.heading, self.back = direction, 0
+        return direction * moved
+
+
+def pump(wheel: Wheel, scroller: Scroller, verbose: bool, settings: Settings,
+         stop: threading.Event) -> None:
+    """Read wheel notifications and emit scroll events until stopped or the device goes away."""
+    settle = Settle(wheel.multiplier // 2)  # half a notch
+    stats = settings.stats = Stats(wheel.counts_per_rotation)
+    while not stop.is_set():
+        if settings.force != wheel.force:
+            wheel.set_force(settings.force)
+        counts = raw = wheel.read(4 if scroller.busy else 100)
+        now = time.monotonic()
+        stats.update(raw, now)
+        if not settings.settle:
+            settle.heading = settle.back = 0  # switched off: start afresh when it's back on
+        elif raw and wheel.force > 0:  # ratcheted: the wheel settles into a notch when it stops
+            counts = settle.feed(raw)
+        if raw and verbose:
+            print(f"    {now - scroller.t0:9.3f}  wheel {raw:+4d}"
+                  + ("" if counts == raw else f"  (passed on {counts:+d})"))
+        if counts:
             if not scroller.busy:
                 scroller.last_tick = now
             scroller.wheel(counts, now)
-        else:
-            scroller.judge(now)  # nothing more waiting: the last packet is complete
         if scroller.busy and now - scroller.last_tick >= TICK:
             scroller.tick(now)
 
@@ -599,60 +438,42 @@ def on_term(signum, frame):
     raise KeyboardInterrupt
 
 
-def cmd_calibrate(args) -> None:
-    warn_options_plus()
-    signal.signal(signal.SIGTERM, on_term)
-    wheel = None
-    try:
-        dev = connect(args.device)
-        if dev is None:
-            sys.exit("Mouse not found. Move it to wake it, then retry.")
-        wheel = Wheel(dev)
-        wheel.configure()
-        print(f"# {dev.name}: {wheel.describe()}")
-        calibrate.run(wheel, dev.name)
-    except KeyboardInterrupt:
-        print("\ncalibration aborted; nothing saved")
-    except (OSError, ValueError, HidppTimeout, HidppError) as e:
-        print(f"\nlost the mouse ({e}); calibration aborted, nothing saved", file=sys.stderr)
-    finally:
-        release(wheel)
-
-
 def cmd_scroll(args) -> None:
-    if args.calibrate:
-        cmd_calibrate(args)
-        return
-    if args.friction < 0 or args.drag < 0 or args.friction + args.drag == 0:
-        sys.exit("--friction and --drag can't be negative, and at least one must be above "
-                 "zero, or a glide would never stop.")
+    if args.ratio <= 0:
+        sys.exit("--ratio must be above zero.")
+    if not 0 <= args.force <= 100:
+        sys.exit("--force must be 0 (free-spin) or 1 to 100 (ratchet force).")
     poster = PrintPoster() if args.dry_run else ScrollPoster()
     if not poster.allowed():
         sys.exit("Not allowed to post input events. Grant your terminal app Accessibility in "
                  "System Settings > Privacy & Security, restart it, and retry.")
     warn_options_plus()
+    settings, stop = Settings(args.force, not args.no_settle), threading.Event()
+    if args.ui:
+        run_with_ui(args, poster, settings, stop)
+    else:
+        signal.signal(signal.SIGTERM, on_term)
+        control(args, poster, settings, stop)
+
+
+def control(args, poster, settings: Settings, stop: threading.Event) -> None:
+    """Run the controller until stop is set; restores the wheel on the way out."""
     screen = Screen()
     natural = system_natural_scrolling() != args.invert
     sign = -1 if natural else 1
-    signal.signal(signal.SIGTERM, on_term)
-
-    recording = open(args.record, "a") if args.record else None
-
-    def record(entry: dict) -> None:
-        recording.write(json.dumps(entry) + "\n")
 
     wheel = None
     try:
-        while True:
+        while not stop.is_set():
             dev = connect(args.device)
             if dev is None:
                 if wheel is None:
                     print("waiting for the mouse (move it to wake it)...")
                 wheel = None
-                time.sleep(1.0)
+                stop.wait(1.0)
                 continue
             try:
-                wheel = Wheel(dev, args.ratchet)
+                wheel = Wheel(dev, settings.force)
                 wheel.configure()
                 print(f"# {dev.name}: {wheel.describe()}")
                 print(f"# {wheel.multiplier} counts/notch x {wheel.ratchets} notches = "
@@ -661,116 +482,133 @@ def cmd_scroll(args) -> None:
                 travel = wheel.circumference_mm * args.ratio
                 density = screen.points_per_mm()
                 print(f"# wheel {wheel.diameter_mm} mm across, {wheel.circumference_mm:.1f} mm "
-                      f"around; ratio {args.ratio:g} -> one slow rotation scrolls "
+                      f"around; ratio {args.ratio:g} -> one rotation scrolls "
                       f"{travel:.1f} mm ({travel * density:.0f} points on this display, "
                       f"{density:.2f} points/mm)")
-                cal = None if args.no_glide else calibrate.load(wheel.counts_per_rotation)
-                if args.no_glide:
-                    print("# flick glide off (--no-glide): the page follows the wheel only")
-                elif cal:
-                    print("# flick glide on (" + ", ".join(
-                        f"{c.label} flicks above {c.threshold:.0f} counts/s"
-                        for c in cal.values())
-                          + f"); friction {args.friction:g} mm/s^2, drag {args.drag:g} /s")
-                else:
-                    print("# flick glide OFF: not calibrated, so the wheel's own spin scrolls "
-                          "the screen. Run `logi scroll --calibrate` once to enable it.")
-                balance = calibrate.balance(cal, args.balance) if cal else {}
-                for d, (gain, _) in balance.items():
-                    print(f"# balance: {cal[d].label} flicks glide {gain:.2f}x faster, to match "
-                          f"{cal[-d].label} ones ("
-                          + ("set by --balance" if args.balance is not None
-                             else "estimated from calibration") + ")")
-                if cal and not balance:
-                    print("# balance: off")
-                braking = bool(args.brake and cal and not args.ratchet)
-                if args.brake:
-                    print("# wheel brake on: the ratchet engages when a glide ends, until the "
-                          "wheel stops" if braking else
-                          "# wheel brake OFF: it needs the flick glide (see above)")
                 scroller = Scroller(poster, screen, travel / wheel.counts_per_rotation,
-                                    args.smooth / 1000, sign,
-                                    args.verbose, cal, args.friction, args.drag,
-                                    wheel.brake if braking else None,
-                                    args.brake_buffer / 1000, balance)
-                if recording:
-                    record({"start": time.monotonic(), "args": vars(args) | {"run": None},
-                            "sign": sign, "mm_per_count": travel / wheel.counts_per_rotation,
-                            "calibration": cal and {d: vars(c) for d, c in cal.items()}})
-                    scroller.record = record
-                pump(wheel, scroller, args.verbose)
+                                    args.smooth / 1000, sign)
+                pump(wheel, scroller, args.verbose, settings, stop)
             except (OSError, ValueError, HidppTimeout, HidppError) as e:
                 print(f"lost the mouse ({e}); reconnecting...")
                 try:
                     dev.h.close()
                 except (OSError, ValueError):
                     pass
-                time.sleep(1.0)
+                stop.wait(1.0)
     except KeyboardInterrupt:
         pass
     finally:
         release(wheel)
-        if recording:
-            recording.close()
-            print(f"# recording saved to {args.record}")
+
+
+# ---------------------------------------------------------------- ui
+
+class Panel:
+    """A small always-on-top window with the ratchet force and the settle filter."""
+
+    def __init__(self, settings: Settings, stop: threading.Event):
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.settings, self.stop = settings, stop
+        root = self.root = tk.Tk()
+        root.title("logi scroll")
+        root.attributes("-topmost", True)
+        root.resizable(False, False)
+        root.protocol("WM_DELETE_WINDOW", stop.set)
+        frame = ttk.Frame(root, padding=12)
+        frame.grid()
+        self.force = tk.DoubleVar(value=settings.force)
+        self.force_text = tk.StringVar()
+        ttk.Label(frame, text="Force").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Scale(frame, variable=self.force, from_=0, to=100, length=240,
+                  command=self.changed).grid(row=0, column=1, padx=10)
+        ttk.Label(frame, textvariable=self.force_text, width=9).grid(row=0, column=2, sticky="w")
+        self.settle = tk.BooleanVar(value=settings.settle)
+        ttk.Checkbutton(frame, text="Absorb the wheel settling into a notch",
+                        variable=self.settle, command=self.changed).grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.stats = tk.StringVar()
+        ttk.Label(frame, textvariable=self.stats, foreground="gray", justify="left",
+                  font="TkFixedFont").grid(row=2, column=0, columnspan=3, sticky="w",
+                                           pady=(10, 0))
+        self.changed()
+        self.poll()
+
+    def changed(self, _=None) -> None:
+        s = self.settings
+        s.settle = self.settle.get()
+        s.force = round(self.force.get())
+        self.force_text.set(f"{s.force}%" if s.force else "free-spin")
+
+    def poll(self) -> None:
+        # Also gives Python a chance to run signal handlers while Tk owns the main thread.
+        if self.stop.is_set():
+            self.root.destroy()
+            return
+        st = self.settings.stats
+        self.stats.set(f"wheel speed    {st.speed:5.1f} rot/s\n"
+                       f"last movement  {st.peak:5.1f} rot/s peak\n"
+                       f"               {st.rotations:5.2f} rotations in {st.seconds:.1f} s")
+        self.root.after(100, self.poll)
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def run_with_ui(args, poster, settings: Settings, stop: threading.Event) -> None:
+    def work() -> None:
+        try:
+            control(args, poster, settings, stop)
+        except SystemExit as e:
+            print(e, file=sys.stderr)
+        finally:
+            stop.set()  # the controller is gone: close the window too
+
+    panel = Panel(settings, stop)
+    # After the window exists: creating it replaces the process's signal handlers.
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda signum, frame: stop.set())
+    worker = threading.Thread(target=work)
+    worker.start()
+    try:
+        panel.run()
+    finally:
+        stop.set()
+        worker.join()
+    print(f"# last settings: --force {settings.force}" + ("" if settings.settle else " --no-settle"))
 
 
 def add_parser(sub) -> None:
     s = sub.add_parser("scroll", help="run the wheel -> trackpad-style scroll controller",
                        description=__doc__,
                        formatter_class=argparse.RawDescriptionHelpFormatter)
-    s.add_argument("--calibrate", action="store_true",
-                   help="measure your slow scrolling and flicks in each direction, save "
-                        "the result, and exit; needed once for the flick glide")
-
-    saved = calibrate.load()
-    factor = saved and calibrate.estimated_balance(saved)
-    estimate = f", currently {factor:.2f}" if factor else "; not calibrated yet"
 
     g = s.add_argument_group("scrolling feel")
     g.add_argument("--ratio", type=float, default=1.0,
                    help="gear ratio: mm scrolled on screen per mm of travel at the wheel's "
                         "rim; 1 = a full rotation scrolls one wheel circumference "
                         "(default %(default)s)")
-    g.add_argument("--friction", type=float, default=600.0,
-                   help="glide friction in mm/s^2: after a flick the page loses this much "
-                        "speed every second, whatever its speed, until it stops. Higher = "
-                        "shorter glides and a more abrupt stop (default %(default)s)")
-    g.add_argument("--drag", type=float, default=1.5,
-                   help="glide drag per second: extra slowing in proportion to speed "
-                        "(deceleration = FRICTION + DRAG x speed), which shortens hard "
-                        "flicks more than light ones; 0 = none (default %(default)s)")
-    g.add_argument("--brake", action="store_true",
-                   help="when a glide ends and the wheel is still spinning, engage the "
-                        "ratchet to stop it, then return to free-spin")
-    g.add_argument("--balance", type=float, metavar="FACTOR",
-                   help="evens out flicking harder in one direction: how many times "
-                        "faster your backward (toward you) flicks are than your forward "
-                        "ones. Forward glides are sped up by FACTOR; below 1 speeds up "
-                        "backward glides instead; 1 = off (default: estimated from "
-                        "calibration" + estimate + ")")
+    g.add_argument("--force", type=int, default=0, metavar="PERCENT",
+                   help="0 leaves the wheel free-spinning; 1 (lightest) to 100 (strongest) "
+                        "keeps it ratcheted at that notch force, still read at full "
+                        "resolution (default %(default)s)")
     g.add_argument("--invert", action="store_true",
                    help="scroll opposite to the system's natural-scrolling setting")
+    g.add_argument("--ui", action="store_true",
+                   help="show a small always-on-top window with a slider for --force and a "
+                        "checkbox for the settle filter, applied live, plus live wheel statistics")
 
     g = s.add_argument_group("system tuning and debugging")
-    g.add_argument("--no-glide", action="store_true",
-                   help="experiment: no flick glide at all; the page only ever follows "
-                        "the wheel, at the gear ratio")
-    g.add_argument("--ratchet", action="store_true",
-                   help="experiment: keep the wheel ratcheted (notched) instead of "
-                        "free-spinning; still read at full resolution")
+    g.add_argument("--no-settle", action="store_true",
+                   help="with --force above 0, a stopping wheel rocks into a notch, and that "
+                        "rocking is normally absorbed so the page doesn't twitch; this "
+                        "passes it through")
     g.add_argument("--smooth", type=float, default=12.0,
                    help="output smoothing time constant in ms; 0 = off (default %(default)s)")
-    g.add_argument("--brake-buffer", type=float, default=350.0,
-                   help="with --brake: keep ignoring the wheel for this many ms after the "
-                        "brake releases (default %(default)s)")
     g.add_argument("--dry-run", action="store_true",
                    help="print the scroll events instead of posting them")
-    g.add_argument("--record", metavar="FILE",
-                   help="append every raw wheel report and decision, with timestamps, to "
-                        "FILE, so a misbehaving scroll can be replayed and analysed later")
     g.add_argument("--verbose", action="store_true",
-                   help="print raw wheel reports and every decision (release, glide, "
-                        "brake, new input)")
+                   help="print each raw wheel report")
 
     s.set_defaults(func=None, run=cmd_scroll)
