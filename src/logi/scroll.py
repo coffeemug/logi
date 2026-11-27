@@ -54,7 +54,7 @@ END_TIMEOUT = 0.10      # no wheel input for this long -> gesture ended
 
 SPEED_WINDOW = 0.15     # the wheel's speed is measured over about this long (seconds)
 BUNCH = 0.003           # reports closer together than this arrived as one radio packet
-SMOOTH_RANGE = (0, 500)  # least and most output smoothing the slider and flag allow (ms)
+SMOOTH_RANGE = (0, 200)  # least and most output smoothing the slider and flag allow (ms)
 TRAIL_RANGE = (1, 20)   # likewise for how far the page may trail the wheel (mm)
 FLOOR_RANGE = (0, 30)   # and for the least smoothing the trail limit may cut down to (ms)
 SMOOTH_RISE = 0.15      # how gradually the smoothing lengthens again as the wheel slows (seconds)
@@ -433,7 +433,7 @@ CONFIG = Path.home() / ".config" / "logi" / "scroll.json"
 # A mouse's settings as they are saved and shown: smooth and floor in ms, trail in mm
 # (0 = no limit). These are the values a mouse with nothing saved starts from.
 DEFAULTS = {"ratio": 1.0, "force": 20, "smooth": 12.0, "trail": 4.0, "floor": 12.0,
-            "settle": True, "invert": False}
+            "invert": False}
 LIMITS = {"ratio": RATIO_RANGE, "force": (0, 100), "smooth": SMOOTH_RANGE,
           "trail": TRAIL_RANGE, "floor": FLOOR_RANGE}
 
@@ -458,7 +458,7 @@ class Profiles:
         values = dict(DEFAULTS)
         saved = self.read().get(mouse)
         for key, value in (saved.items() if isinstance(saved, dict) else ()):
-            if key in ("settle", "invert"):
+            if key == "invert":
                 values[key] = bool(value)
             elif key in LIMITS and isinstance(value, (int, float)):
                 low, high = LIMITS[key]
@@ -500,7 +500,6 @@ class Settings:
         # smooth: output smoothing time constant in seconds; 0 = off
         # trail: most the page may trail the wheel, in mm; None = no limit
         # floor: the trail limit never cuts the smoothing below this (seconds)
-        # settle: absorb the wheel rocking into a notch when it stops
         # invert: scroll opposite to the system's natural-scrolling setting
         self.apply(DEFAULTS | self.profiles.overrides)
         self.smooth_now = self.smooth  # the smoothing in effect, written by the controller for the UI
@@ -517,11 +516,11 @@ class Settings:
         self.ratio, self.force = values["ratio"], values["force"]
         self.smooth, self.floor = values["smooth"] / 1000, values["floor"] / 1000
         self.trail = values["trail"] or None
-        self.settle, self.invert = values["settle"], values["invert"]
+        self.invert = values["invert"]
 
     def values(self) -> dict:
         return {"ratio": self.ratio, "force": self.force, "smooth": self.smooth * 1000,
-                "trail": self.trail or 0, "floor": self.floor * 1000, "settle": self.settle,
+                "trail": self.trail or 0, "floor": self.floor * 1000,
                 "invert": self.invert}
 
     def use(self, mouse: str, tunable: bool) -> None:
@@ -611,51 +610,15 @@ class Stats:
                 self.seconds = self.last - self.began
 
 
-class Settle:
-    """Swallows the wheel rocking into a notch when it stops.
-
-    A ratcheted wheel doesn't stop where it's left: the magnet pulls it into the
-    nearest notch, often backwards, and it can rock once or twice on the way. That
-    is real movement, and passed on it makes the page twitch back and forth.
-
-    This works like slack in a gear train: after the wheel reverses, movement is
-    absorbed until it has gone `slack` counts the new way, and movement back in
-    the original direction first takes up whatever slack was used. Rocking within
-    half a notch therefore moves nothing, while a real reversal loses only that
-    half notch once.
-    """
-
-    def __init__(self, slack: int):
-        self.slack = slack  # counts of reversal that are absorbed
-        self.heading = 0    # direction the wheel was last really going
-        self.back = 0       # counts the wheel now sits behind its furthest point
-
-    def feed(self, counts: int) -> int:
-        direction = 1 if counts > 0 else -1
-        if self.heading == 0:
-            self.heading = direction
-        if direction == self.heading:
-            taken = min(self.back, abs(counts))
-            self.back -= taken
-            return direction * (abs(counts) - taken)
-        self.back += abs(counts)
-        if self.back <= self.slack:
-            return 0
-        moved = self.back - self.slack  # a real reversal: pass on what's beyond the slack
-        self.heading, self.back = direction, 0
-        return direction * moved
-
-
 def pump(wheel: Wheel, scroller: Scroller, verbose: bool, settings: Settings,
          stop: threading.Event) -> None:
     """Read wheel notifications and emit scroll events until stopped or the device goes away."""
-    settle = Settle(wheel.multiplier // 2)  # half a notch
     stats = settings.stats = Stats(wheel.counts_per_rotation)
     # Until stopped, or the window asks for another mouse or a fresh look for mice.
     while not (stop.is_set() or settings.rescan or settings.device != wheel.dev.name):
-        counts = raw = wheel.read(4 if scroller.busy else 100)
+        counts = wheel.read(4 if scroller.busy else 100)
         now = time.monotonic()
-        stats.update(raw, now)
+        stats.update(counts, now)
         # The speed the smoothing goes by: the steady reading, unless the quick one says
         # the wheel is already going much faster (the start of a flick, which the
         # steady reading is slow to see).
@@ -665,13 +628,8 @@ def pump(wheel: Wheel, scroller: Scroller, verbose: bool, settings: Settings,
         # of a drag.
         if settings.force != wheel.force and now - wheel.force_sent >= FORCE_PAUSE:
             wheel.set_force(settings.force, now)
-        if not settings.settle:
-            settle.heading = settle.back = 0  # switched off: start afresh when it's back on
-        elif raw and wheel.force > 0:  # ratcheted: the wheel settles into a notch when it stops
-            counts = settle.feed(raw)
-        if raw and verbose:
-            print(f"    {now - scroller.t0:9.3f}  wheel {raw:+4d}"
-                  + ("" if counts == raw else f"  (passed on {counts:+d})"))
+        if counts and verbose:
+            print(f"    {now - scroller.t0:9.3f}  wheel {counts:+4d}")
         if counts:
             if not scroller.busy:
                 scroller.last_tick = now
@@ -706,8 +664,6 @@ def on_term(signum, frame):
 
 def cmd_scroll(args) -> None:
     given = {key: getattr(args, key) for key in LIMITS if getattr(args, key) is not None}
-    if args.no_settle:
-        given["settle"] = False
     if args.invert:
         given["invert"] = True
     for key, (low, high) in LIMITS.items():
@@ -842,21 +798,17 @@ class Panel:
             ttk.Label(row, textvariable=text, width=9).grid(row=at, column=2, sticky="w")
         self.tunable = True  # whether the force slider sets a force, or just ratchet on/off
         self.version = settings.version  # the load of settings the sliders show
-        self.settle = tk.BooleanVar(value=settings.settle)
-        ttk.Checkbutton(frame, text="Absorb the wheel settling into a notch",
-                        variable=self.settle, command=self.changed).grid(
-            row=2, column=0, sticky="w", pady=(8, 0))
         self.invert = tk.BooleanVar(value=settings.invert)
         ttk.Checkbutton(frame, text="Invert the scroll direction",
                         variable=self.invert, command=self.changed).grid(
-            row=3, column=0, sticky="w")
+            row=2, column=0, sticky="w", pady=(8, 0))
         self.on_top = tk.BooleanVar(value=True)
         ttk.Checkbutton(frame, text="Keep this window on top",
                         variable=self.on_top, command=self.changed).grid(
-            row=4, column=0, sticky="w")
+            row=3, column=0, sticky="w")
         self.stats = tk.StringVar()
         ttk.Label(frame, textvariable=self.stats, foreground="gray", justify="left",
-                  font="TkFixedFont").grid(row=5, column=0, sticky="w", pady=(10, 0))
+                  font="TkFixedFont").grid(row=4, column=0, sticky="w", pady=(10, 0))
         self.last = self.apply()  # the values last shown; what differs later gets saved
         self.poll()
 
@@ -871,7 +823,6 @@ class Panel:
              "smooth": float(round(self.smooth.get())),
              "trail": trail if trail <= TRAIL_RANGE[1] else 0,  # the last step: no limit
              "floor": float(round(self.floor.get())),
-             "settle": self.settle.get(),
              "invert": self.invert.get()}
         self.settings.apply(v)
         self.ratio_text.set(f"\u00d7{v['ratio']:.2f}")
@@ -907,7 +858,6 @@ class Panel:
             self.smooth.set(v["smooth"])
             self.trail.set(v["trail"] or TRAIL_RANGE[1] + 1)
             self.floor.set(v["floor"])
-            self.settle.set(v["settle"])
             self.invert.set(v["invert"])
             self.last = self.apply()
 
@@ -968,7 +918,6 @@ def run_with_ui(args, poster, settings: Settings, stop: threading.Event) -> None
         worker.join()
     print(f"# last settings: --ratio {settings.ratio:g} --force {settings.force} --smooth {settings.smooth * 1000:g}"
           + f" --trail {settings.trail or 0:g} --floor {settings.floor * 1000:g}"
-          + ("" if settings.settle else " --no-settle")
           + (" --invert" if settings.invert else ""))
 
 
@@ -995,10 +944,6 @@ def add_parser(sub) -> None:
                         "wheel statistics")
 
     g = s.add_argument_group("system tuning and debugging")
-    g.add_argument("--no-settle", action="store_true",
-                   help="a stopping ratcheted wheel rocks into a notch, and that "
-                        "rocking is normally absorbed so the page doesn't twitch; this "
-                        "passes it through")
     g.add_argument("--trail", type=float, default=None, metavar="MM",
                    help="the most the page may trail the wheel, in mm. The page trails by "
                         "its speed x the smoothing, so when the wheel is fast the smoothing "
