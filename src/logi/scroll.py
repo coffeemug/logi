@@ -14,6 +14,12 @@ The wheel is ratcheted at a set force (--force), or free-spinning at 0.
 With --ui a small always-on-top window has a list of the mice to pick from,
 sliders for the ratio, the force, the smoothing, the trail limit and its
 floor, and shows live wheel statistics.
+
+Each mouse has its own settings, kept in ~/.config/logi/scroll.json. A change
+made in the window is saved there at once, and a mouse's settings are loaded
+when it is first used and whenever the window switches to it. Settings given
+on the command line override the saved ones for the mouse in use at startup
+only; they are not saved unless changed in the window.
 """
 
 from __future__ import annotations
@@ -21,13 +27,16 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.util
+import json
 import math
+import os
 import signal
 import subprocess
 import sys
 import threading
 import time
 from collections import deque
+from pathlib import Path
 
 from . import (F_SMARTSHIFT, F_SMARTSHIFT_ENH, Device, HidppError, HidppTimeout, find_devices)
 
@@ -194,7 +203,8 @@ class Scroller:
         if not self.busy:
             # New gesture: the pointer may have moved to a display of another density.
             self.points_per_mm = self.screen.points_per_mm()
-        pixels = (self.sign * counts * self.mm_per_count * self.settings.ratio
+        sign = -self.sign if self.settings.invert else self.sign
+        pixels = (sign * counts * self.mm_per_count * self.settings.ratio
                   * self.points_per_mm)
         # The wheel has turned round when it has gone a few counts against what the
         # smoothing still owes the page. What is owed is then dropped, so the page turns
@@ -302,7 +312,6 @@ class Wheel:
         self.diameter_mm = caps[3] or 24  # 0 = not reported; 24 is the MX Master 3S wheel
         self.circumference_mm = math.pi * self.diameter_mm
         self.saved_mode = dev.call(F_HIRES_WHEEL, 1)[0]
-        self.saved_smart = bytes(dev.call(self.smart, self.smart_get)[:3])
 
     def configure(self) -> None:
         d = self.dev
@@ -360,7 +369,10 @@ class Wheel:
         return None
 
     def restore(self) -> None:
-        """Hand the wheel back to the OS so it keeps working after we exit."""
+        """Hand the wheel's reports back to the OS so it keeps working after we exit.
+
+        The ratchet, its force and SmartShift are left as they were last set here.
+        """
         d = self.dev
         # If it was already diverted when we started (Options+, or a crashed run),
         # restoring that would leave a dead wheel: fall back to plain native reports.
@@ -368,8 +380,6 @@ class Wheel:
         if mode & MODE_DIVERT:
             mode &= MODE_INVERT
         d.call(F_HIRES_WHEEL, 2, bytes([mode]))
-        d.call(self.smart, self.smart_set, bytes([self.saved_smart[0], self.saved_smart[1],
-                                                  self.saved_smart[2] if self.tunable else 0]))
 
 
 def options_plus_running() -> bool:
@@ -418,26 +428,111 @@ def connect(wanted: str | None, match: str) -> tuple[Device | None, list[str]]:
 
 # ---------------------------------------------------------------- main loop
 
+CONFIG = Path.home() / ".config" / "logi" / "scroll.json"
+
+# A mouse's settings as they are saved and shown: smooth and floor in ms, trail in mm
+# (0 = no limit). These are the values a mouse with nothing saved starts from.
+DEFAULTS = {"ratio": 1.0, "force": 20, "smooth": 12.0, "trail": 4.0, "floor": 12.0,
+            "settle": True, "invert": False}
+LIMITS = {"ratio": RATIO_RANGE, "force": (0, 100), "smooth": SMOOTH_RANGE,
+          "trail": TRAIL_RANGE, "floor": FLOOR_RANGE}
+
+
+class Profiles:
+    """Each mouse's settings, in a file. path None = keep nothing (for tests)."""
+
+    def __init__(self, path: Path | None = None, overrides: dict | None = None):
+        self.path = path
+        self.overrides = overrides or {}  # from the command line; used by the first load only
+
+    def read(self) -> dict:
+        try:
+            mice = json.loads(self.path.read_text())["mice"]
+            return mice if isinstance(mice, dict) else {}
+        except (AttributeError, OSError, ValueError, KeyError, TypeError):
+            return {}
+
+    def load(self, mouse: str) -> dict:
+        """The settings to use for this mouse: the defaults, then what is saved for it,
+        then (the first time only) what the command line gave."""
+        values = dict(DEFAULTS)
+        saved = self.read().get(mouse)
+        for key, value in (saved.items() if isinstance(saved, dict) else ()):
+            if key in ("settle", "invert"):
+                values[key] = bool(value)
+            elif key in LIMITS and isinstance(value, (int, float)):
+                low, high = LIMITS[key]
+                if not (key == "trail" and value == 0):  # 0 = no limit
+                    value = min(max(value, low), high)
+                values[key] = int(value) if key == "force" else float(value)
+        values.update(self.overrides)
+        self.overrides = {}
+        return values
+
+    def save(self, mouse: str, changes: dict) -> None:
+        if self.path is None:
+            return
+        mice = self.read()
+        if not isinstance(mice.get(mouse), dict):
+            mice[mouse] = {}
+        mice[mouse].update(changes)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fresh = self.path.with_suffix(".tmp")
+            fresh.write_text(json.dumps({"mice": mice}, indent=2, sort_keys=True) + "\n")
+            os.replace(fresh, self.path)
+        except OSError as e:
+            print(f"warning: could not save settings to {self.path} ({e})", file=sys.stderr)
+
+
 class Settings:
     """What can change while running. The UI writes, the controller reads."""
 
-    def __init__(self, ratio: float = 1.0, force: int = 20, smooth: float = 0.012,
-                 settle: bool = True, trail: float | None = None,
-                 floor: float = 0.012):
-        self.ratio = ratio          # gear ratio from the wheel's rim to the page
-        self.force = force          # ratchet force in percent; 0 = free-spin
-        self.smooth = smooth        # output smoothing time constant in seconds; 0 = off
-        self.trail = trail          # most the page may trail the wheel, in mm; None = no limit
-        self.floor = floor          # the trail limit never cuts the smoothing below this (seconds)
-        self.smooth_now = smooth    # the smoothing in effect, written by the controller for the UI
+    def __init__(self, profiles: Profiles | None = None):
+        self.profiles = profiles or Profiles()
+        # The controller loads a mouse's settings, the UI changes them: under this lock,
+        # so a change made for one mouse can't land on the next.
+        self.lock = threading.RLock()
+        self.profile: str | None = None  # the mouse whose settings these are
+        self.version = 0            # goes up each time a mouse's settings are loaded
+        # ratio: gear ratio from the wheel's rim to the page
+        # force: ratchet force in percent; 0 = free-spin
+        # smooth: output smoothing time constant in seconds; 0 = off
+        # trail: most the page may trail the wheel, in mm; None = no limit
+        # floor: the trail limit never cuts the smoothing below this (seconds)
+        # settle: absorb the wheel rocking into a notch when it stops
+        # invert: scroll opposite to the system's natural-scrolling setting
+        self.apply(DEFAULTS | self.profiles.overrides)
+        self.smooth_now = self.smooth  # the smoothing in effect, written by the controller for the UI
         self.trailing = 0.0         # how far the page trails the wheel now (mm), likewise
-        self.settle = settle        # absorb the wheel rocking into a notch when it stops
         self.stats = Stats(1)       # written by the controller for the UI to show
         self.device: str | None = None  # name of the mouse to use; the UI's pick, else the controller's
         self.mice: list[str] = []   # names of the usable mice found at the last scan
         self.rescan = False         # set by the UI to have the controller look for mice again
         self.status = "looking for mice..."  # what the controller is doing, for the UI
         self.tunable = True         # whether the mouse in use can set its ratchet force, likewise
+
+    def apply(self, values: dict) -> None:
+        """Take settings in the units they are saved in (see DEFAULTS)."""
+        self.ratio, self.force = values["ratio"], values["force"]
+        self.smooth, self.floor = values["smooth"] / 1000, values["floor"] / 1000
+        self.trail = values["trail"] or None
+        self.settle, self.invert = values["settle"], values["invert"]
+
+    def values(self) -> dict:
+        return {"ratio": self.ratio, "force": self.force, "smooth": self.smooth * 1000,
+                "trail": self.trail or 0, "floor": self.floor * 1000, "settle": self.settle,
+                "invert": self.invert}
+
+    def use(self, mouse: str, tunable: bool) -> None:
+        """A mouse has been connected. If it is another one than before, its settings
+        are loaded; the same one coming back keeps what is set."""
+        with self.lock:
+            self.tunable = tunable
+            if mouse != self.profile:
+                self.apply(self.profiles.load(mouse))
+                self.profile = mouse
+            self.version += 1
 
 
 def speed_between(samples, t0: float, t1: float) -> float:
@@ -591,7 +686,7 @@ def release(wheel: Wheel | None) -> None:
         return
     try:
         wheel.restore()
-        print(f"\n# restored: {wheel.describe()}")
+        print(f"\n# wheel handed back: {wheel.describe()}")
     except (OSError, ValueError, HidppTimeout, HidppError) as e:
         print(f"\nwarning: could not restore the wheel ({e}). Power-cycle the mouse "
               f"if the wheel is unresponsive.", file=sys.stderr)
@@ -610,23 +705,22 @@ def on_term(signum, frame):
 
 
 def cmd_scroll(args) -> None:
-    if not RATIO_RANGE[0] <= args.ratio <= RATIO_RANGE[1]:
-        sys.exit(f"--ratio must be between {RATIO_RANGE[0]:g} and {RATIO_RANGE[1]:g}.")
-    if not 0 <= args.force <= 100:
-        sys.exit("--force must be between 0 and 100.")
-    if not SMOOTH_RANGE[0] <= args.smooth <= SMOOTH_RANGE[1]:
-        sys.exit(f"--smooth must be between {SMOOTH_RANGE[0]} and {SMOOTH_RANGE[1]}.")
-    if args.trail != 0 and not TRAIL_RANGE[0] <= args.trail <= TRAIL_RANGE[1]:
-        sys.exit(f"--trail must be between {TRAIL_RANGE[0]} and {TRAIL_RANGE[1]}, or 0.")
-    if not FLOOR_RANGE[0] <= args.floor <= FLOOR_RANGE[1]:
-        sys.exit(f"--floor must be between {FLOOR_RANGE[0]} and {FLOOR_RANGE[1]}.")
+    given = {key: getattr(args, key) for key in LIMITS if getattr(args, key) is not None}
+    if args.no_settle:
+        given["settle"] = False
+    if args.invert:
+        given["invert"] = True
+    for key, (low, high) in LIMITS.items():
+        if key in given and not (low <= given[key] <= high or key == "trail" and given[key] == 0):
+            sys.exit(f"--{key} must be between {low:g} and {high:g}"
+                     + (", or 0." if key == "trail" else "."))
     poster = PrintPoster() if args.dry_run else ScrollPoster()
     if not poster.allowed():
         sys.exit("Not allowed to post input events. Grant your terminal app Accessibility in "
                  "System Settings > Privacy & Security, restart it, and retry.")
     warn_options_plus()
-    settings = Settings(args.ratio, args.force, args.smooth / 1000, not args.no_settle,
-                        args.trail or None, args.floor / 1000)
+    settings = Settings(Profiles(CONFIG, given))
+    print(f"# settings are kept per mouse in {CONFIG}")
     stop = threading.Event()
     if args.ui:
         run_with_ui(args, poster, settings, stop)
@@ -638,7 +732,7 @@ def cmd_scroll(args) -> None:
 def control(args, poster, settings: Settings, stop: threading.Event) -> None:
     """Run the controller until stop is set; restores the wheel on the way out."""
     screen = Screen()
-    natural = system_natural_scrolling() != args.invert
+    natural = system_natural_scrolling()  # settings.invert turns it round, per mouse
     sign = -1 if natural else 1
 
     wheel = None
@@ -659,14 +753,17 @@ def control(args, poster, settings: Settings, stop: threading.Event) -> None:
             waiting = False
             settings.device = dev.name
             try:
-                wheel = Wheel(dev, settings.force)
+                wheel = Wheel(dev)
+                settings.use(dev.name, wheel.tunable)  # this mouse's own settings
+                wheel.force = settings.force
                 wheel.configure()
-                settings.tunable, settings.status = wheel.tunable, "connected"
+                settings.status = "connected"
                 print(f"# {dev.name}: {wheel.describe()}"
                       + ("" if wheel.tunable else "; this mouse's ratchet is only on or off"))
                 print(f"# {wheel.multiplier} counts/notch x {wheel.ratchets} notches = "
                       f"{wheel.counts_per_rotation} counts/rotation; "
-                      f"direction={'natural' if natural else 'traditional'}; ctrl-c to stop")
+                      f"direction={'natural' if natural != settings.invert else 'traditional'}; "
+                      f"ctrl-c to stop")
                 travel = wheel.circumference_mm * settings.ratio
                 density = screen.points_per_mm()
                 print(f"# wheel {wheel.diameter_mm} mm across, {wheel.circumference_mm:.1f} mm "
@@ -744,40 +841,75 @@ class Panel:
                       command=lambda _: self.changed()).grid(row=at, column=1, padx=10)
             ttk.Label(row, textvariable=text, width=9).grid(row=at, column=2, sticky="w")
         self.tunable = True  # whether the force slider sets a force, or just ratchet on/off
-        self.tuned = settings.force  # the force to go back to on a mouse that can set it
+        self.version = settings.version  # the load of settings the sliders show
         self.settle = tk.BooleanVar(value=settings.settle)
         ttk.Checkbutton(frame, text="Absorb the wheel settling into a notch",
                         variable=self.settle, command=self.changed).grid(
             row=2, column=0, sticky="w", pady=(8, 0))
+        self.invert = tk.BooleanVar(value=settings.invert)
+        ttk.Checkbutton(frame, text="Invert the scroll direction",
+                        variable=self.invert, command=self.changed).grid(
+            row=3, column=0, sticky="w")
         self.on_top = tk.BooleanVar(value=True)
         ttk.Checkbutton(frame, text="Keep this window on top",
                         variable=self.on_top, command=self.changed).grid(
-            row=3, column=0, sticky="w")
+            row=4, column=0, sticky="w")
         self.stats = tk.StringVar()
         ttk.Label(frame, textvariable=self.stats, foreground="gray", justify="left",
-                  font="TkFixedFont").grid(row=4, column=0, sticky="w", pady=(10, 0))
-        self.changed()
+                  font="TkFixedFont").grid(row=5, column=0, sticky="w", pady=(10, 0))
+        self.last = self.apply()  # the values last shown; what differs later gets saved
         self.poll()
 
-    def changed(self) -> None:
-        s = self.settings
-        s.ratio = round(self.ratio.get() / 0.05) * 0.05
-        self.ratio_text.set(f"\u00d7{s.ratio:.2f}")
+    def apply(self) -> dict:
+        """Pass what the sliders and boxes say on to the settings; returns it."""
         if not self.tunable:
             # A mouse whose ratchet is only on or off: the slider has just its two ends.
             self.force.set(100 if self.force.get() >= 50 else 0)
-        s.force = round(self.force.get())
-        self.force_text.set("free-spin" if not s.force else
-                            f"{s.force}%" if self.tunable else "ratchet")
-        s.smooth = round(self.smooth.get()) / 1000
-        self.smooth_text.set(f"{s.smooth * 1000:.0f} ms" if s.smooth else "off")
         trail = round(self.trail.get() * 2) / 2  # steps of half a millimetre
-        s.trail = trail if trail <= TRAIL_RANGE[1] else None
-        self.trail_text.set(f"{s.trail:g} mm" if s.trail else "no limit")
-        s.floor = round(self.floor.get()) / 1000
-        self.floor_text.set(f"{s.floor * 1000:.0f} ms" if s.floor else "none")
-        s.settle = self.settle.get()
+        v = {"ratio": round(round(self.ratio.get() / 0.05) * 0.05, 2),
+             "force": round(self.force.get()),
+             "smooth": float(round(self.smooth.get())),
+             "trail": trail if trail <= TRAIL_RANGE[1] else 0,  # the last step: no limit
+             "floor": float(round(self.floor.get())),
+             "settle": self.settle.get(),
+             "invert": self.invert.get()}
+        self.settings.apply(v)
+        self.ratio_text.set(f"\u00d7{v['ratio']:.2f}")
+        self.force_text.set("free-spin" if not v["force"] else
+                            f"{v['force']}%" if self.tunable else "ratchet")
+        self.smooth_text.set(f"{v['smooth']:.0f} ms" if v["smooth"] else "off")
+        self.trail_text.set(f"{v['trail']:g} mm" if v["trail"] else "no limit")
+        self.floor_text.set(f"{v['floor']:.0f} ms" if v["floor"] else "none")
+        return v
+
+    def changed(self) -> None:
+        """Something in the window was changed: apply it, and save it for this mouse."""
         self.root.attributes("-topmost", self.on_top.get())
+        s = self.settings
+        with s.lock:
+            if s.version != self.version:
+                return  # another mouse's settings have just been loaded; poll() shows them
+            v = self.apply()
+            changes = {key: v[key] for key in v if v[key] != self.last[key]}
+            self.last = v
+            if changes and s.profile:
+                s.profiles.save(s.profile, changes)
+
+    def show(self) -> None:
+        """Set the sliders and boxes from settings the controller has loaded."""
+        s = self.settings
+        with s.lock:
+            self.version, self.tunable = s.version, s.tunable
+            v = s.values()
+            self.ratio.set(v["ratio"])
+            # A mouse whose ratchet is only on or off: any force at all means on.
+            self.force.set(v["force"] if s.tunable else 100 if v["force"] else 0)
+            self.smooth.set(v["smooth"])
+            self.trail.set(v["trail"] or TRAIL_RANGE[1] + 1)
+            self.floor.set(v["floor"])
+            self.settle.set(v["settle"])
+            self.invert.set(v["invert"])
+            self.last = self.apply()
 
     def picked(self) -> None:
         self.settings.device = self.mouse.get()  # the controller switches to it
@@ -800,16 +932,8 @@ class Panel:
                 names.append(s.device)  # picked, but asleep or away: still on the list
             self.mice.configure(values=names)
             self.mouse.set(s.device or "")
-        # On a mouse whose ratchet is only on or off the force slider has two positions;
-        # the force set before is kept for when a mouse that can set it is back.
-        if s.tunable != self.tunable:
-            self.tunable = s.tunable
-            if s.tunable:
-                self.force.set(self.tuned)
-            else:
-                self.tuned = s.force
-                self.force.set(100 if s.force else 0)
-            self.changed()
+        if s.version != self.version:
+            self.show()
         self.stats.set(f"{s.status}\n"
                        f"wheel speed    {st.speed:5.1f} rot/s\n"
                        f"smoothing      {s.smooth_now * 1000:5.0f} ms now\n"
@@ -844,7 +968,8 @@ def run_with_ui(args, poster, settings: Settings, stop: threading.Event) -> None
         worker.join()
     print(f"# last settings: --ratio {settings.ratio:g} --force {settings.force} --smooth {settings.smooth * 1000:g}"
           + f" --trail {settings.trail or 0:g} --floor {settings.floor * 1000:g}"
-          + ("" if settings.settle else " --no-settle"))
+          + ("" if settings.settle else " --no-settle")
+          + (" --invert" if settings.invert else ""))
 
 
 def add_parser(sub) -> None:
@@ -853,14 +978,14 @@ def add_parser(sub) -> None:
                        formatter_class=argparse.RawDescriptionHelpFormatter)
 
     g = s.add_argument_group("scrolling feel")
-    g.add_argument("--ratio", type=float, default=1.0,
+    g.add_argument("--ratio", type=float, default=None,
                    help="gear ratio: mm scrolled on screen per mm of travel at the wheel's "
                         "rim; 1 = a full rotation scrolls one wheel circumference "
-                        f"({RATIO_RANGE[0]:g} to {RATIO_RANGE[1]:g}, default %(default)s)")
-    g.add_argument("--force", type=int, default=20,
+                        f"({RATIO_RANGE[0]:g} to {RATIO_RANGE[1]:g}, default 1)")
+    g.add_argument("--force", type=int, default=None,
                    help="ratchet force in percent, 1 to 100; 0 = free-spin. On a mouse "
                         "whose ratchet is only on or off (MX Master 3S) any value above 0 "
-                        "is on (default %(default)s)")
+                        "is on (default 20)")
     g.add_argument("--invert", action="store_true",
                    help="scroll opposite to the system's natural-scrolling setting")
     g.add_argument("--ui", action="store_true",
@@ -874,21 +999,21 @@ def add_parser(sub) -> None:
                    help="a stopping ratcheted wheel rocks into a notch, and that "
                         "rocking is normally absorbed so the page doesn't twitch; this "
                         "passes it through")
-    g.add_argument("--trail", type=float, default=4.0, metavar="MM",
+    g.add_argument("--trail", type=float, default=None, metavar="MM",
                    help="the most the page may trail the wheel, in mm. The page trails by "
                         "its speed x the smoothing, so when the wheel is fast the smoothing "
                         "is cut to keep within this: slow scrolling gets all of --smooth, "
                         "a flick little of it. 0 = no limit, the same smoothing at every "
-                        f"speed ({TRAIL_RANGE[0]} to {TRAIL_RANGE[1]}, default %(default)s)")
-    g.add_argument("--floor", type=float, default=12.0, metavar="MS",
+                        f"speed ({TRAIL_RANGE[0]} to {TRAIL_RANGE[1]}, default 4)")
+    g.add_argument("--floor", type=float, default=None, metavar="MS",
                    help="the least smoothing --trail may cut down to, in ms. Some is "
                         "needed to blur the bursts the mouse's radio delivers movement "
                         "in; but while it holds, a fast wheel's page trails by more than "
                         f"--trail. 0 = none ({FLOOR_RANGE[0]} to {FLOOR_RANGE[1]}, default "
-                        "%(default)s)")
-    g.add_argument("--smooth", type=float, default=12.0,
+                        "12)")
+    g.add_argument("--smooth", type=float, default=None,
                    help="output smoothing time constant in ms; 0 = off "
-                        f"({SMOOTH_RANGE[0]} to {SMOOTH_RANGE[1]}, default %(default)s)")
+                        f"({SMOOTH_RANGE[0]} to {SMOOTH_RANGE[1]}, default 12)")
     g.add_argument("--dry-run", action="store_true",
                    help="print the scroll events instead of posting them")
     g.add_argument("--verbose", action="store_true",
