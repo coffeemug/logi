@@ -46,6 +46,7 @@ SPEED_WINDOW = 0.15     # the wheel's speed is measured over about this long (se
 BUNCH = 0.003           # reports closer together than this arrived as one radio packet
 SMOOTH_RANGE = (0, 100)  # least and most output smoothing the slider and flag allow (ms)
 RATIO_RANGE = (0.1, 5.0)  # likewise for the gear ratio
+REVERSAL = 3             # wheel counts the other way that make a change of direction
 FORCE_PAUSE = 0.03      # a force command is sent at most this often (seconds)
 MOVEMENT_GAP = 0.3      # silence this long separates one wheel movement from the next (seconds)
 MOVEMENT_MIN = 0.05     # a movement shorter than this many rotations isn't worth showing
@@ -168,6 +169,8 @@ class Scroller:
         # mm_per_count is at ratio 1; settings.ratio and settings.smooth can change while running.
         self.settings, self.sign = settings, sign
         self.pending = 0.0     # pixels accepted but not yet emitted
+        self.against = 0       # wheel counts now running against what is pending
+        self.turned = 0.0      # and the pixels they came to
         self.carry = 0.0       # sub-pixel remainder
         self.active = False    # inside a began..ended gesture
         self.last_input = 0.0
@@ -183,17 +186,35 @@ class Scroller:
         if not self.busy:
             # New gesture: the pointer may have moved to a display of another density.
             self.points_per_mm = self.screen.points_per_mm()
-        self.pending += (self.sign * counts * self.mm_per_count * self.settings.ratio
-                         * self.points_per_mm)
+        pixels = (self.sign * counts * self.mm_per_count * self.settings.ratio
+                  * self.points_per_mm)
+        # The wheel has turned round when it has gone a few counts against what the
+        # smoothing still owes the page. What is owed is then dropped, so the page turns
+        # at once and doesn't first run on the old way. A count or two the wrong way
+        # is a wobble of the finger, and must not empty the pool.
+        if pixels * self.pending < 0:
+            self.against += abs(counts)
+            self.turned += pixels
+            if self.against >= REVERSAL:
+                self.pending, self.carry, pixels = 0.0, 0.0, self.turned
+                self.against, self.turned = 0, 0.0
+        else:
+            self.against, self.turned = 0, 0.0
+        self.pending += pixels
 
     def tick(self, now: float) -> None:
         dt, self.last_tick = min(now - self.last_tick, 0.1), now
         idle = now - self.last_input > END_TIMEOUT
         smooth = self.settings.smooth
-        if smooth > 0 and not idle:
+        if smooth <= 0:
+            out = self.pending
+        elif not idle:
             out = self.pending * (1 - math.exp(-dt / smooth))
         else:
-            out = self.pending  # no smoothing, or flushing the tail before "ended"
+            # The wheel has stopped: what the smoothing still owes the page is dropped.
+            # Paying it out now would be a jump, and paying it out gradually would
+            # keep the page moving after the wheel.
+            out = 0.0
         self.pending -= out
         self.carry += out
         pixels = int(self.carry)
