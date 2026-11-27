@@ -35,6 +35,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -878,6 +879,47 @@ def control(args, poster, settings: Settings, stop: threading.Event) -> None:
 
 # ---------------------------------------------------------------- ui
 
+def gear() -> str:
+    points = []
+    for tooth in range(8):  # each tooth: up its flank, across its top, down, along the rim
+        for turn, radius in ((-0.21, 7.0), (-0.12, 9.6), (0.12, 9.6), (0.21, 7.0)):
+            angle = (tooth + turn) * math.pi / 4
+            points.append(f"{12 + radius * math.cos(angle):.2f} {12 + radius * math.sin(angle):.2f}")
+    return f'<path d="M{" L".join(points)} Z"/><circle cx="12" cy="12" r="3.2"/>'
+
+
+# The icons of the window's pages, as the insides of 24 x 24 SVG drawings: a gear, and
+# mice as seen from above (the MX Vertical from the side). Outlines only; the bolder
+# stroke of class "w" is the wheel.
+ICONS = {
+    "general": gear(),
+    # Tall, with the thumb rest sweeping out to the left and the thumb wheel on it.
+    "master": '<path d="M10 2.5 H15.5 C18.5 2.5 20 4.5 20 8 V15.5 C20 19 18 21.5 15 21.5 H11 '
+              'C9 21.5 7.8 20.8 7 19.5 C4 19 2.5 17.5 2.5 15 C2.5 12.8 4.2 11.6 6.8 11.2 '
+              'V7 C6.8 4.2 8 2.5 10 2.5 Z"/><path class="w" d="M13.4 5.6 V9.2"/>'
+              '<path d="M4.7 14.9 L6.6 14.2"/>',
+    # Small and symmetrical.
+    "anywhere": '<rect x="7" y="4.5" width="10" height="15.5" rx="5"/>'
+                '<path class="w" d="M12 7.4 V10.6"/>',
+    # From the side: a tall slanted grip on a flat base.
+    "vertical": '<path d="M8.5 3 C11.5 2 14.5 3.5 16.5 7.5 C18.5 11.5 20 15 20 18 '
+                'C20 19.6 19 20.5 17.5 20.5 H6 C4.6 20.5 4 19.6 4 18.5 C4 16 6 14.5 6.2 11 '
+                'C6.4 7.5 6.5 4 8.5 3 Z"/><path class="w" d="M14.4 7.4 L15.9 10.6"/>',
+    "mouse": '<rect x="6" y="2.5" width="12" height="19" rx="6"/>'
+             '<path class="w" d="M12 5.8 V9.4"/>',
+}
+
+
+def icon_svg(page: str, colour: str) -> str:
+    """The SVG for a page's icon, going by the page's name."""
+    kind = page.lower()
+    kind = "general" if page == "General" else next(
+        (k for k in ("master", "anywhere", "vertical") if k in kind), "mouse")
+    return ('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+            f'<g fill="none" stroke="{colour}" stroke-width="1.5" stroke-linejoin="round" '
+            f'stroke-linecap="round"><style>.w{{stroke-width:2.2}}</style>{ICONS[kind]}</g></svg>')
+
+
 class Panel:
     """The settings window: a list of pages down the left (General, then one for each
     connected mouse), and the page picked on the right."""
@@ -899,7 +941,10 @@ class Panel:
         ttk.Separator(root, orient="vertical").grid(row=0, column=1, sticky="ns")
         self.body = ttk.Frame(root, padding=(18, 14))
         self.body.grid(row=0, column=2, sticky="nsew")
-        self.items: dict[str, tk.Label] = {}   # the list down the left, by page name
+        self.items: dict[str, tk.Frame] = {}   # the list down the left, by page name
+        self.parts: dict = {}                  # each one's icon and label
+        self.icons: dict[str, str] = {}        # icon images made so far, by their SVG
+        self.icon_dir = tempfile.TemporaryDirectory()  # where the system reads them from
         self.pages: dict[str, ttk.Frame] = {}  # and the pages
         self.picked = "General"
         self.notes: dict = {}  # by mouse: shows or clears its page's "Saving..." note
@@ -948,16 +993,43 @@ class Panel:
     # ---- the list of pages
 
     def add_page(self, name: str):
-        item = self.tk.Label(self.side, text=name, anchor="w", padx=10, pady=5)
-        item.bind("<Button-1>", lambda _: self.pick(name))
+        tk = self.tk
+        item = tk.Frame(self.side, padx=8, pady=4)
+        icon = tk.Label(item)
+        icon.pack(side="left")
+        label = tk.Label(item, text=name, anchor="w", padx=7)
+        label.pack(side="left", fill="x", expand=True)
+        for widget in (item, icon, label):
+            widget.bind("<Button-1>", lambda _: self.pick(name))
         self.items[name] = item
-        self.plain = (item.cget("background"), item.cget("foreground"))
+        self.parts[name] = (icon, label)
+        self.plain = (label.cget("background"), label.cget("foreground"))
         page = self.pages[name] = self.ttk.Frame(self.body)
         self.arrange()
         return page
 
+    def icon(self, page: str, colour: str) -> str:
+        """The image of a page's icon in a colour; "" if it can't be made.
+
+        Drawn from SVG by the system (an "nsimage"), so it is sharp on any display,
+        which a Tk drawing isn't.
+        """
+        red, green, blue = (c >> 8 for c in self.root.winfo_rgb(colour))
+        svg = icon_svg(page, f"#{red:02x}{green:02x}{blue:02x}")
+        if svg not in self.icons:
+            path = Path(self.icon_dir.name) / f"{len(self.icons)}.svg"
+            path.write_text(svg)
+            try:
+                self.icons[svg] = self.root.tk.call(
+                    "image", "create", "nsimage", "-source", str(path), "-as", "file",
+                    "-width", 22, "-height", 22)
+            except self.tk.TclError:
+                self.icons[svg] = ""
+        return self.icons[svg]
+
     def remove_page(self, name: str) -> None:
         self.items.pop(name).destroy()
+        self.parts.pop(name)
         self.notes.pop(name, None)
         self.pages.pop(name).destroy()
         self.arrange()
@@ -975,8 +1047,13 @@ class Panel:
         self.picked = name
         for other, item in self.items.items():
             on = other == name
-            item.configure(background=self.SELECTED if on else self.plain[0],
-                           foreground="white" if on else self.plain[1])
+            icon, label = self.parts[other]
+            back = self.SELECTED if on else self.plain[0]
+            front = "white" if on else self.plain[1]
+            for widget in (item, icon, label):
+                widget.configure(background=back)
+            label.configure(foreground=front)
+            icon.configure(image=self.icon(other, front))
             if on:
                 self.pages[other].grid(row=0, column=0, sticky="nsew")
             else:
