@@ -9,12 +9,10 @@
 The page follows the wheel through a fixed gear ratio. There is no glide: when
 the wheel stops, the page stops.
 
-The ratchet force follows the wheel's speed in steps (--curve): one force up to
-some speed, another above it, and so on. So the wheel can be firmly notched
-when slow and nearly free when flicked, or any other arrangement.
+The wheel is ratcheted at a set force (--force), or free-spinning at 0.
 
-With --ui a small always-on-top window shows the steps as a graph whose points
-can be dragged, added and removed while scrolling.
+With --ui a small always-on-top window has a list of the mice to pick from,
+sliders for the ratio, the force and the smoothing, and shows live wheel statistics.
 """
 
 from __future__ import annotations
@@ -46,11 +44,9 @@ END_TIMEOUT = 0.10      # no wheel input for this long -> gesture ended
 
 SPEED_WINDOW = 0.15     # the wheel's speed is measured over about this long (seconds)
 BUNCH = 0.003           # reports closer together than this arrived as one radio packet
-COOLOFF_RANGE = (30, 1000)  # shortest and longest cooloff the slider and flag allow (ms)
-UP_COLOR, DOWN_COLOR = "#1a9850", "#c2185b"  # force-change arrows on the graph
-HELD_UP_COLOR, HELD_DOWN_COLOR = "#a9d9b8", "#e6a8c4"  # ones the cooloff held back
-PEAK_COLOR = "#6a3fb5"                        # peak-speed marks on the graph
-GRAPH_SPEED = 12.0      # fastest wheel speed on the curve graph (rotations/s)
+SMOOTH_RANGE = (0, 100)  # least and most output smoothing the slider and flag allow (ms)
+RATIO_RANGE = (0.1, 5.0)  # likewise for the gear ratio
+FORCE_PAUSE = 0.03      # a force command is sent at most this often (seconds)
 MOVEMENT_GAP = 0.3      # silence this long separates one wheel movement from the next (seconds)
 MOVEMENT_MIN = 0.05     # a movement shorter than this many rotations isn't worth showing
 
@@ -165,11 +161,12 @@ class PrintPoster:
 class Scroller:
     """Converts wheel counts into phased pixel scroll events, through the gear."""
 
-    def __init__(self, poster, screen, mm_per_count: float, smooth: float, sign: int):
+    def __init__(self, poster, screen, mm_per_count: float, settings, sign: int):
         self.poster = poster
         self.screen, self.mm_per_count = screen, mm_per_count
         self.points_per_mm = screen.points_per_mm()
-        self.smooth, self.sign = smooth, sign
+        # mm_per_count is at ratio 1; settings.ratio and settings.smooth can change while running.
+        self.settings, self.sign = settings, sign
         self.pending = 0.0     # pixels accepted but not yet emitted
         self.carry = 0.0       # sub-pixel remainder
         self.active = False    # inside a began..ended gesture
@@ -186,13 +183,15 @@ class Scroller:
         if not self.busy:
             # New gesture: the pointer may have moved to a display of another density.
             self.points_per_mm = self.screen.points_per_mm()
-        self.pending += self.sign * counts * self.mm_per_count * self.points_per_mm
+        self.pending += (self.sign * counts * self.mm_per_count * self.settings.ratio
+                         * self.points_per_mm)
 
     def tick(self, now: float) -> None:
         dt, self.last_tick = min(now - self.last_tick, 0.1), now
         idle = now - self.last_input > END_TIMEOUT
-        if self.smooth > 0 and not idle:
-            out = self.pending * (1 - math.exp(-dt / self.smooth))
+        smooth = self.settings.smooth
+        if smooth > 0 and not idle:
+            out = self.pending * (1 - math.exp(-dt / smooth))
         else:
             out = self.pending  # no smoothing, or flushing the tail before "ended"
         self.pending -= out
@@ -322,62 +321,54 @@ def system_natural_scrolling() -> bool:
     return r.stdout.strip() != "0"  # unset means natural (the macOS default)
 
 
-def connect(match: str) -> Device | None:
-    hits = [d for d in find_devices() if match.lower() in d.name.lower()]
-    for d in hits[1:]:
-        d.h.close()
-    return hits[0] if hits else None
+def usable(dev: Device) -> bool:
+    """True for a mouse this can drive: a hi-res wheel whose ratchet can be switched."""
+    try:
+        return bool(dev.get_feature(F_HIRES_WHEEL)
+                    and (dev.get_feature(F_SMARTSHIFT) or dev.get_feature(F_SMARTSHIFT_ENH)))
+    except (OSError, ValueError, HidppTimeout, HidppError):
+        return False
+
+
+def connect(wanted: str | None, match: str) -> tuple[Device | None, list[str]]:
+    """Look for mice. Returns the one to use, opened, and the names of all usable ones.
+
+    wanted: the name picked in the window, if any; only that mouse will do then.
+    match: otherwise a mouse whose name contains this is preferred (--device), and
+    failing that the first one found.
+    """
+    devices = find_devices()
+    mice = [d for d in devices if usable(d)]
+    if wanted is not None:
+        chosen = next((d for d in mice if d.name == wanted), None)
+    else:
+        chosen = next((d for d in mice if match.lower() in d.name.lower()),
+                      mice[0] if mice else None)
+    for d in devices:  # devices behind one receiver share a handle
+        if chosen is None or d.h is not chosen.h:
+            try:
+                d.h.close()
+            except (OSError, ValueError):
+                pass
+    return chosen, sorted({d.name for d in mice})
 
 
 # ---------------------------------------------------------------- main loop
 
-def parse_curve(text: str) -> list[tuple[float, float]]:
-    """'0:60,2:20,4:5' -> [(0, 60), (2, 20), (4, 5)]: force percent from each wheel speed up."""
-    try:
-        points = sorted((float(a), float(b)) for a, b in
-                        (item.split(":") for item in text.split(",")))
-    except ValueError:
-        raise argparse.ArgumentTypeError(
-            "expected SPEED:FORCE pairs, for example 0:60,2:20,4:5") from None
-    if any(x < 0 or not 0 <= y <= 100 for x, y in points):
-        raise argparse.ArgumentTypeError("speeds can't be negative and forces go from 0 to 100")
-    if any(b[0] - a[0] < 0.05 for a, b in zip(points, points[1:])):
-        raise argparse.ArgumentTypeError("two points are at the same speed")
-    return points
-
-
-def format_curve(points) -> str:
-    return ",".join(f"{x:.2f}".rstrip("0").rstrip(".") + f":{y:.0f}" for x, y in points)
-
-
-def curve_force(points, speed: float) -> float:
-    """Force (percent) at a wheel speed: a step function through the points.
-
-    Each point sets the force from its own speed up to the next point's speed.
-    Below the first point the force is the first point's.
-    """
-    force = points[0][1]
-    for start, level in points:
-        if speed < start:
-            break
-        force = level
-    return force
-
-
 class Settings:
     """What can change while running. The UI writes, the controller reads."""
 
-    def __init__(self, curve, cooloff: float = 0.2, settle: bool = True):
-        self.curve = list(curve)    # [(rotations/s, force %)], sorted; replaced whole, never edited
-        self.cooloff = cooloff      # seconds after a force command before one the other way
+    def __init__(self, ratio: float = 1.0, force: int = 20, smooth: float = 0.012,
+                 settle: bool = True):
+        self.ratio = ratio          # gear ratio from the wheel's rim to the page
+        self.force = force          # ratchet force in percent; 0 = free-spin
+        self.smooth = smooth        # output smoothing time constant in seconds; 0 = off
         self.settle = settle        # absorb the wheel rocking into a notch when it stops
-        self.peaks: list[float] = []  # peak speed of every movement since starting
         self.stats = Stats(1)       # written by the controller for the UI to show
-        self.force = 0              # force now applied, likewise
-
-    def limit(self, force: float) -> int:
-        """A force from the curve as the mouse can take it; 0 = free-spin."""
-        return max(0, min(100, round(force)))
+        self.device: str | None = None  # name of the mouse to use; the UI's pick, else the controller's
+        self.mice: list[str] = []   # names of the usable mice found at the last scan
+        self.rescan = False         # set by the UI to have the controller look for mice again
+        self.status = "looking for mice..."  # what the controller is doing, for the UI
 
 
 def speed_between(samples, t0: float, t1: float) -> float:
@@ -423,12 +414,8 @@ def speed_between(samples, t0: float, t1: float) -> float:
 class Stats:
     """Figures about the wheel's movement, for the window. Speeds in rotations/s."""
 
-    def __init__(self, counts_per_rotation: int, peaks: list | None = None):
+    def __init__(self, counts_per_rotation: int):
         self.counts_per_rotation = counts_per_rotation
-        # Fastest speed of every finished movement so far. The list is the caller's,
-        # so it outlives this object (a new one is made each time the mouse reconnects).
-        self.peaks = peaks if peaks is not None else []
-        self.peak_logged = True  # whether the movement on show has been added to it
         self.recent: deque[tuple[float, int]] = deque()  # (time, counts) of the last half second
         self.speed = 0.0      # now
         # The movement on show: its fastest speed, distance and duration.
@@ -438,21 +425,11 @@ class Stats:
         # the mouse), and that shouldn't wipe the figures of the last real movement.
         self.now_peak = self.now_rotations = 0.0
         self.began = self.last = 0.0
-        # Force changes, as (speed then, force before, force wanted, sent?): sent is False
-        # for one the cooloff held back. Those of the movement under way, and those of
-        # the movement on show.
-        self.now_changes: list[tuple[float, int, int, bool]] = []
-        self.changes = self.now_changes
-        self.now_id = self.shown_id = 0  # which movement each of those is
-
-    def force_changed(self, before: int, after: int, sent: bool = True) -> None:
-        self.now_changes.append((self.speed, before, after, sent))
 
     def update(self, counts: int | None, now: float) -> None:
         if counts:
             if now - self.last > MOVEMENT_GAP:  # a new movement
                 self.began, self.now_peak, self.now_rotations = now, 0.0, 0.0
-                self.now_changes, self.now_id = [], self.now_id + 1
             self.last = now
             self.now_rotations += abs(counts) / self.counts_per_rotation
             self.recent.append((now, counts))
@@ -465,11 +442,6 @@ class Stats:
             if self.now_rotations >= MOVEMENT_MIN:
                 self.peak, self.rotations = self.now_peak, self.now_rotations
                 self.seconds = self.last - self.began
-                self.changes, self.shown_id = self.now_changes, self.now_id
-                self.peak_logged = False
-        elif not self.peak_logged:  # the movement on show has just ended
-            self.peaks.append(self.peak)
-            self.peak_logged = True
 
 
 class Settle:
@@ -511,34 +483,16 @@ def pump(wheel: Wheel, scroller: Scroller, verbose: bool, settings: Settings,
          stop: threading.Event) -> None:
     """Read wheel notifications and emit scroll events until stopped or the device goes away."""
     settle = Settle(wheel.multiplier // 2)  # half a notch
-    stats = settings.stats = Stats(wheel.counts_per_rotation, settings.peaks)
-    heading = 0  # direction of the last force command: +1 raised, -1 lowered, 0 none yet
-    held = None  # the force the cooloff is holding back right now, if any
-    while not stop.is_set():
+    stats = settings.stats = Stats(wheel.counts_per_rotation)
+    # Until stopped, or the window asks for another mouse or a fresh look for mice.
+    while not (stop.is_set() or settings.rescan or settings.device != wheel.dev.name):
         counts = raw = wheel.read(4 if scroller.busy else 100)
         now = time.monotonic()
         stats.update(raw, now)
-        # The ratchet force follows the wheel's speed along the curve.
-        # A change in the same direction as the last one goes out at once, so the
-        # force can climb or fall through several steps quickly. A change the other
-        # way has to wait until the cooloff since the last command is over, so a speed
-        # reading wobbling around a step can't flip the force back and forth; then,
-        # if the force still isn't what the curve says for the speed the wheel has
-        # by then, the command goes out.
-        want = settings.limit(curve_force(settings.curve, stats.speed))
-        direction = (want > wheel.force) - (want < wheel.force)
-        reversal = direction and heading and direction != heading
-        if not direction:
-            held = None
-        elif now - wheel.force_sent >= (settings.cooloff if reversal
-                                        else COOLOFF_RANGE[0] / 1000):
-            stats.force_changed(wheel.force, want)
-            wheel.set_force(want, now)
-            heading, held = direction, None
-        elif reversal and want != held:
-            held = want  # note each change the cooloff holds back, once
-            stats.force_changed(wheel.force, want, sent=False)
-        settings.force = wheel.force
+        # The force slider: pass a new force on to the mouse, but not on every pixel
+        # of a drag.
+        if settings.force != wheel.force and now - wheel.force_sent >= FORCE_PAUSE:
+            wheel.set_force(settings.force, now)
         if not settings.settle:
             settle.heading = settle.back = 0  # switched off: start afresh when it's back on
         elif raw and wheel.force > 0:  # ratcheted: the wheel settles into a notch when it stops
@@ -579,16 +533,18 @@ def on_term(signum, frame):
 
 
 def cmd_scroll(args) -> None:
-    if args.ratio <= 0:
-        sys.exit("--ratio must be above zero.")
-    if not COOLOFF_RANGE[0] <= args.cooloff <= COOLOFF_RANGE[1]:
-        sys.exit(f"--cooloff must be between {COOLOFF_RANGE[0]} and {COOLOFF_RANGE[1]}.")
+    if not RATIO_RANGE[0] <= args.ratio <= RATIO_RANGE[1]:
+        sys.exit(f"--ratio must be between {RATIO_RANGE[0]:g} and {RATIO_RANGE[1]:g}.")
+    if not 0 <= args.force <= 100:
+        sys.exit("--force must be between 0 and 100.")
+    if not SMOOTH_RANGE[0] <= args.smooth <= SMOOTH_RANGE[1]:
+        sys.exit(f"--smooth must be between {SMOOTH_RANGE[0]} and {SMOOTH_RANGE[1]}.")
     poster = PrintPoster() if args.dry_run else ScrollPoster()
     if not poster.allowed():
         sys.exit("Not allowed to post input events. Grant your terminal app Accessibility in "
                  "System Settings > Privacy & Security, restart it, and retry.")
     warn_options_plus()
-    settings = Settings(args.curve, args.cooloff / 1000, not args.no_settle)
+    settings = Settings(args.ratio, args.force, args.smooth / 1000, not args.no_settle)
     stop = threading.Event()
     if args.ui:
         run_with_ui(args, poster, settings, stop)
@@ -604,33 +560,46 @@ def control(args, poster, settings: Settings, stop: threading.Event) -> None:
     sign = -1 if natural else 1
 
     wheel = None
+    waiting = False  # whether "waiting" has been said since a mouse was last connected
     try:
         while not stop.is_set():
-            dev = connect(args.device)
+            settings.rescan = False
+            dev, settings.mice = connect(settings.device, args.device)
             if dev is None:
-                if wheel is None:
-                    print("waiting for the mouse (move it to wake it)...")
-                wheel = None
+                settings.status = "waiting for " + (settings.device or "a mouse") + "..."
+                if not waiting:
+                    print(f"{settings.status} (move it to wake it)")
+                waiting = True
+                # A second is long enough not to hammer the mice, and the window's
+                # choice of another mouse shouldn't have to wait longer.
                 stop.wait(1.0)
                 continue
+            waiting = False
+            settings.device, settings.status = dev.name, "connected"
             try:
-                wheel = Wheel(dev, settings.limit(settings.curve[0][1]))
+                wheel = Wheel(dev, settings.force)
                 wheel.configure()
                 print(f"# {dev.name}: {wheel.describe()}")
                 print(f"# {wheel.multiplier} counts/notch x {wheel.ratchets} notches = "
                       f"{wheel.counts_per_rotation} counts/rotation; "
                       f"direction={'natural' if natural else 'traditional'}; ctrl-c to stop")
-                travel = wheel.circumference_mm * args.ratio
+                travel = wheel.circumference_mm * settings.ratio
                 density = screen.points_per_mm()
                 print(f"# wheel {wheel.diameter_mm} mm across, {wheel.circumference_mm:.1f} mm "
-                      f"around; ratio {args.ratio:g} -> one rotation scrolls "
+                      f"around; ratio {settings.ratio:g} -> one rotation scrolls "
                       f"{travel:.1f} mm ({travel * density:.0f} points on this display, "
                       f"{density:.2f} points/mm)")
-                scroller = Scroller(poster, screen, travel / wheel.counts_per_rotation,
-                                    args.smooth / 1000, sign)
+                scroller = Scroller(poster, screen,
+                                    wheel.circumference_mm / wheel.counts_per_rotation,
+                                    settings, sign)
                 pump(wheel, scroller, args.verbose, settings, stop)
+                # Stopped, or off to another mouse or a fresh look: hand this one back.
+                settings.status = "looking for mice..."
+                release(wheel)
+                wheel = None
             except (OSError, ValueError, HidppTimeout, HidppError) as e:
                 print(f"lost the mouse ({e}); reconnecting...")
+                settings.status, wheel = "reconnecting...", None
                 try:
                     dev.h.close()
                 except (OSError, ValueError):
@@ -645,22 +614,13 @@ def control(args, poster, settings: Settings, stop: threading.Event) -> None:
 # ---------------------------------------------------------------- ui
 
 class Panel:
-    """A small always-on-top window: the force steps as an editable graph, plus stats."""
-
-    W, H = 380, 210                 # canvas size
-    L, R, T, B = 40, 12, 12, 26     # margins around the plot
-    GRAB = 10                       # how near a click must be to a point to grab it (pixels)
+    """A small always-on-top window: sliders for the ratio, force and smoothing, plus stats."""
 
     def __init__(self, settings: Settings, stop: threading.Event):
         import tkinter as tk
         from tkinter import ttk
 
         self.settings, self.stop = settings, stop
-        self.points = [list(p) for p in settings.curve]
-        self.cursor = ""   # cursor now shown over the graph
-        self.held = None   # what is being dragged: ("point" | "level" | "edge", point index)
-        self.trail = []    # (speed, force) the wheel has been through in this movement
-        self.shown_id = 0  # the movement the trail belongs to
         root = self.root = tk.Tk()
         root.title("logi scroll")
         root.attributes("-topmost", True)
@@ -668,231 +628,80 @@ class Panel:
         root.protocol("WM_DELETE_WINDOW", stop.set)
         frame = ttk.Frame(root, padding=12)
         frame.grid()
-        c = self.canvas = tk.Canvas(frame, width=self.W, height=self.H, background="white",
-                                    highlightthickness=1, highlightbackground="#bbb")
-        c.grid(row=0, column=0, sticky="w")
-        c.bind("<Button-1>", self.press)
-        c.bind("<B1-Motion>", self.drag)
-        c.bind("<ButtonRelease-1>", self.let_go)
-        c.bind("<Motion>", self.hover)
-        for remove in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
-            c.bind(remove, self.remove)
-        self.hint = tk.StringVar(value="drag points or lines; click to add a point; right-click to remove")
-        self.legend(ttk, frame)
-        ttk.Label(frame, textvariable=self.hint, foreground="gray").grid(
-            row=1, column=0, sticky="w")
+        top = ttk.Frame(frame)
+        top.grid(row=0, column=0, sticky="w", pady=(0, 8))
+        ttk.Label(top, text="Mouse").pack(side="left")
+        self.mouse = tk.StringVar()
+        self.mice = ttk.Combobox(top, textvariable=self.mouse, state="readonly", width=24)
+        self.mice.pack(side="left", padx=10)
+        self.mice.bind("<<ComboboxSelected>>", lambda _: self.picked())
+        ttk.Button(top, text="Rescan", command=self.rescan).pack(side="left")
+        self.shown = None  # the (mice, device) the box was last filled from
         row = ttk.Frame(frame)
-        row.grid(row=2, column=0, sticky="w", pady=(8, 0))
-        self.cooloff = tk.DoubleVar(value=settings.cooloff * 1000)
-        self.cooloff_text = tk.StringVar()
-        ttk.Label(row, text="Cooloff").pack(side="left")
-        ttk.Scale(row, variable=self.cooloff, from_=COOLOFF_RANGE[0], to=COOLOFF_RANGE[1],
-                  length=210, command=lambda _: self.changed()).pack(side="left", padx=10)
-        ttk.Label(row, textvariable=self.cooloff_text, width=8).pack(side="left")
+        row.grid(row=1, column=0, sticky="w")
+        self.ratio = tk.DoubleVar(value=settings.ratio)
+        self.force = tk.DoubleVar(value=settings.force)
+        self.smooth = tk.DoubleVar(value=settings.smooth * 1000)
+        self.force_text, self.smooth_text = tk.StringVar(), tk.StringVar()
+        self.ratio_text = tk.StringVar()
+        sliders = (("Ratio", self.ratio, RATIO_RANGE, self.ratio_text),
+                   ("Force", self.force, (0, 100), self.force_text),
+                   ("Smoothing", self.smooth, SMOOTH_RANGE, self.smooth_text))
+        for at, (name, var, (low, high), text) in enumerate(sliders):
+            ttk.Label(row, text=name).grid(row=at, column=0, sticky="w", pady=2)
+            ttk.Scale(row, variable=var, from_=low, to=high, length=210,
+                      command=lambda _: self.changed()).grid(row=at, column=1, padx=10)
+            ttk.Label(row, textvariable=text, width=9).grid(row=at, column=2, sticky="w")
         self.settle = tk.BooleanVar(value=settings.settle)
         ttk.Checkbutton(frame, text="Absorb the wheel settling into a notch",
                         variable=self.settle, command=self.changed).grid(
-            row=3, column=0, sticky="w", pady=(8, 0))
+            row=2, column=0, sticky="w", pady=(8, 0))
         self.on_top = tk.BooleanVar(value=True)
         ttk.Checkbutton(frame, text="Keep this window on top",
                         variable=self.on_top, command=self.changed).grid(
-            row=4, column=0, sticky="w")
+            row=3, column=0, sticky="w")
         self.stats = tk.StringVar()
         ttk.Label(frame, textvariable=self.stats, foreground="gray", justify="left",
-                  font="TkFixedFont").grid(row=5, column=0, sticky="w", pady=(10, 0))
+                  font="TkFixedFont").grid(row=4, column=0, sticky="w", pady=(10, 0))
         self.changed()
         self.poll()
 
-    def legend(self, ttk, frame) -> None:
-        import tkinter as tk
-        row = ttk.Frame(frame)
-        row.grid(row=6, column=0, sticky="w", pady=(6, 0))
-        for mark, color, text in (("\u25b2", UP_COLOR, "up"), ("\u25bc", DOWN_COLOR, "down"),
-                                  ("\u25b3", HELD_UP_COLOR, ""),
-                                  ("\u25bd", HELD_DOWN_COLOR, "held back"),
-                                  ("\u25cf", "#f0a030", "snapshots"),
-                                  ("\u25c6", PEAK_COLOR, "peaks")):
-            tk.Label(row, text=mark, foreground=color).pack(side="left")
-            if text:
-                ttk.Label(row, text=text, foreground="gray").pack(side="left", padx=(0, 8))
-
-    # -------------------------------------------------------- graph geometry
-
-    def x(self, speed: float) -> float:
-        return self.L + (self.W - self.L - self.R) * min(speed, GRAPH_SPEED) / GRAPH_SPEED
-
-    def y(self, force: float) -> float:
-        return self.H - self.B - (self.H - self.T - self.B) * force / 100
-
-    def at(self, event) -> tuple[float, float]:
-        """(speed, force) under the pointer, kept inside the graph."""
-        speed = (event.x - self.L) / (self.W - self.L - self.R) * GRAPH_SPEED
-        force = (self.H - self.B - event.y) / (self.H - self.T - self.B) * 100
-        return min(max(speed, 0.0), GRAPH_SPEED), min(max(force, 0.0), 100.0)
-
-    def nearest(self, event):
-        """Index of the point under the pointer, or None."""
-        best = min(range(len(self.points)), key=lambda i: math.hypot(
-            self.x(self.points[i][0]) - event.x, self.y(self.points[i][1]) - event.y))
-        px, py = self.points[best]
-        near = math.hypot(self.x(px) - event.x, self.y(py) - event.y) <= self.GRAB
-        return best if near else None
-
-    def grabbed(self, event):
-        """What is under the pointer: a point, a line, or None.
-
-        ("point", i)  point i: moves freely
-        ("edge", i)   the vertical line at point i's speed: moves left and right only
-        ("level", i)  the horizontal line at point i's force: moves up and down only
-        """
-        i = self.nearest(event)
-        if i is not None:
-            return "point", i
-        points, reach = self.points, self.GRAB / 2
-        for i in range(1, len(points)):
-            ends = sorted((self.y(points[i - 1][1]), self.y(points[i][1])))
-            if (abs(event.x - self.x(points[i][0])) <= reach
-                    and ends[0] - reach <= event.y <= ends[1] + reach):
-                return "edge", i
-        for i, (speed, force) in enumerate(points):
-            left = self.x(0) if i == 0 else self.x(speed)  # the first level runs back to zero
-            right = self.x(points[i + 1][0]) if i + 1 < len(points) else self.x(GRAPH_SPEED)
-            if left <= event.x <= right and abs(event.y - self.y(force)) <= reach:
-                return "level", i
-        return None
-
-    # -------------------------------------------------------- editing
-
-    def hover(self, event) -> None:
-        kind = (self.held or self.grabbed(event) or ("", 0))[0]
-        # macOS has its own resize cursors; elsewhere Tk's scrollbar arrows do the job.
-        mac = sys.platform == "darwin"
-        cursor = {"point": "pointinghand" if mac else "hand2",
-                  "edge": "resizeleftright" if mac else "sb_h_double_arrow",
-                  "level": "resizeupdown" if mac else "sb_v_double_arrow"}.get(kind, "")
-        if cursor != self.cursor:
-            self.cursor = cursor
-            self.canvas.configure(cursor=cursor)
-
-    def let_go(self, event) -> None:
-        self.held = None
-        self.hover(event)
-
-    def press(self, event) -> None:
-        self.held = self.grabbed(event)
-        if self.held is None:  # empty space: a new point there
-            speed, force = self.at(event)
-            if any(abs(speed - p[0]) < 0.1 for p in self.points):
-                return  # directly above or below a point: there can be one force per speed
-            self.points.append([speed, force])
-            self.points.sort()
-            self.held = "point", self.points.index([speed, force])
-        self.drag(event)
-
-    def drag(self, event) -> None:
-        if self.held is None:
-            return
-        (kind, i), (speed, force) = self.held, self.at(event)
-        if kind == "level":
-            speed = self.points[i][0]  # a horizontal line only moves up and down
-        elif kind == "edge":
-            force = self.points[i][1]  # a vertical line only moves left and right
-        # A point can't pass its neighbours.
-        low = self.points[i - 1][0] + 0.1 if i > 0 else 0.0
-        high = self.points[i + 1][0] - 0.1 if i < len(self.points) - 1 else GRAPH_SPEED
-        self.points[i] = [round(min(max(speed, low), high), 2), float(round(force))]
-        self.hint.set(f"{self.points[i][0]:.1f} rot/s  \u2192  {self.points[i][1]:.0f}%")
-        self.changed()
-
-    def remove(self, event) -> None:
-        i = self.nearest(event)
-        if i is not None and len(self.points) > 1:
-            del self.points[i]
-            self.changed()
-
     def changed(self) -> None:
         s = self.settings
-        s.curve = [tuple(p) for p in self.points]
+        s.ratio = round(self.ratio.get() / 0.05) * 0.05
+        self.ratio_text.set(f"\u00d7{s.ratio:.2f}")
+        s.force = round(self.force.get())
+        self.force_text.set(f"{s.force}%" if s.force else "free-spin")
+        s.smooth = round(self.smooth.get()) / 1000
+        self.smooth_text.set(f"{s.smooth * 1000:.0f} ms" if s.smooth else "off")
         s.settle = self.settle.get()
-        s.cooloff = round(self.cooloff.get(), -1) / 1000  # steps of 10 ms
-        self.cooloff_text.set(f"{s.cooloff * 1000:.0f} ms")
         self.root.attributes("-topmost", self.on_top.get())
-        self.draw()
 
-    # -------------------------------------------------------- drawing
+    def picked(self) -> None:
+        self.settings.device = self.mouse.get()  # the controller switches to it
+        self.mice.selection_clear()
 
-    def draw(self) -> None:
-        c = self.canvas
-        c.delete("all")
-        for force in (0, 25, 50, 75, 100):
-            c.create_line(self.L, self.y(force), self.W - self.R, self.y(force), fill="#eee")
-            c.create_text(self.L - 6, self.y(force), text=f"{force}%", anchor="e", fill="#888",
-                          font=("TkDefaultFont", 9))
-        for speed in range(0, int(GRAPH_SPEED) + 1, 2):
-            c.create_line(self.x(speed), self.T, self.x(speed), self.H - self.B, fill="#eee")
-            last = speed == int(GRAPH_SPEED)
-            c.create_text(self.x(speed) + (8 if last else 0), self.H - self.B + 10,
-                          text=f"{speed} rot/s" if last else str(speed),
-                          anchor="e" if last else "center", fill="#888",
-                          font=("TkDefaultFont", 9))
-        # Steps: level from each point to the next one's speed, then straight up or down.
-        points = self.settings.curve
-        line = [self.x(0), self.y(points[0][1])]
-        for (speed, force), after in zip(points, points[1:] + [(GRAPH_SPEED, None)]):
-            line += [self.x(speed), self.y(force), self.x(after[0]), self.y(force)]
-        c.create_line(*line, fill="#2a6fdb", width=2)
-        # Peak speed of every movement since starting: a tick on the speed axis each, so
-        # they pile up where flicks usually land. The movement on show gets a diamond.
-        base = self.H - self.B
-        for peak in list(self.settings.peaks):
-            c.create_line(self.x(peak), base, self.x(peak), base - 9, fill=PEAK_COLOR)
-        latest = self.settings.stats.peak
-        if latest > 0:
-            px = self.x(latest)
-            c.create_polygon(px, base - 16, px + 5, base - 10, px, base - 4, px - 5, base - 10,
-                             fill=PEAK_COLOR, outline="white")
-        # The trail: snapshots of (speed, force in effect) through the movement on show.
-        for speed, force in self.trail:
-            c.create_oval(self.x(speed) - 2, self.y(force) - 2, self.x(speed) + 2,
-                          self.y(force) + 2, fill="#f0a030", outline="")
-        for speed, force in self.points:
-            c.create_oval(self.x(speed) - 5, self.y(force) - 5, self.x(speed) + 5,
-                          self.y(force) + 5, fill="white", outline="#2a6fdb", width=2)
-        # Every force command sent in that movement: an arrow from the force before to
-        # the force asked for, at the speed the wheel had then.
-        # Ones the cooloff held back are dashed and pale, and drawn underneath.
-        changes = list(self.settings.stats.changes)
-        for speed, before, after, sent in sorted(changes, key=lambda change: change[3]):
-            color = ((UP_COLOR if sent else HELD_UP_COLOR) if after > before
-                     else (DOWN_COLOR if sent else HELD_DOWN_COLOR))
-            c.create_line(self.x(speed), self.y(before), self.x(speed), self.y(after),
-                          fill=color, width=2, arrow="last", arrowshape=(9, 11, 5),
-                          dash=() if sent else (4, 3))
-        st, force = self.settings.stats, self.settings.force
-        c.create_oval(self.x(st.speed) - 4, self.y(force) - 4, self.x(st.speed) + 4,
-                      self.y(force) + 4, fill="#e8502a", outline="", tags="live")
+    def rescan(self) -> None:
+        self.settings.rescan = True  # the controller lets go of the mouse and looks again
 
     def poll(self) -> None:
         # Also gives Python a chance to run signal handlers while Tk owns the main thread.
         if self.stop.is_set():
             self.root.destroy()
             return
-        st, force = self.settings.stats, self.settings.force
-        # The trail is where the wheel has been in this movement: speed against force.
-        if st.shown_id != self.shown_id:  # a new movement is on show
-            self.shown_id, self.trail = st.shown_id, []
-        if st.speed > 0:
-            self.trail.append((st.speed, force))
-        self.draw()
-        changes = [change for change in st.changes if change[3]]
-        held = len(st.changes) - len(changes)
-        ups = sum(1 for _, before, after, _ in changes if after > before)
-        self.stats.set(f"wheel speed    {st.speed:5.1f} rot/s   force {force:3d}%\n"
+        s, st = self.settings, self.settings.stats
+        # The controller finds the mice; show what it found and which one it is using.
+        if (s.mice, s.device) != self.shown:
+            self.shown = (s.mice, s.device)
+            names = list(s.mice)
+            if s.device and s.device not in names:
+                names.append(s.device)  # picked, but asleep or away: still on the list
+            self.mice.configure(values=names)
+            self.mouse.set(s.device or "")
+        self.stats.set(f"{s.status}\n"
+                       f"wheel speed    {st.speed:5.1f} rot/s\n"
                        f"last movement  {st.peak:5.1f} rot/s peak\n"
-                       f"               {st.rotations:5.2f} rotations in {st.seconds:.1f} s\n"
-                       f"               {len(changes)} force changes "
-                       f"({ups} up, {len(changes) - ups} down)\n"
-                       f"               {held} held back by the cooloff")
+                       f"               {st.rotations:5.2f} rotations in {st.seconds:.1f} s")
         self.root.after(33, self.poll)
 
     def run(self) -> None:
@@ -919,8 +728,7 @@ def run_with_ui(args, poster, settings: Settings, stop: threading.Event) -> None
     finally:
         stop.set()
         worker.join()
-    print(f"# last settings: --curve {format_curve(settings.curve)}"
-          + f" --cooloff {settings.cooloff * 1000:g}"
+    print(f"# last settings: --ratio {settings.ratio:g} --force {settings.force} --smooth {settings.smooth * 1000:g}"
           + ("" if settings.settle else " --no-settle"))
 
 
@@ -933,27 +741,16 @@ def add_parser(sub) -> None:
     g.add_argument("--ratio", type=float, default=1.0,
                    help="gear ratio: mm scrolled on screen per mm of travel at the wheel's "
                         "rim; 1 = a full rotation scrolls one wheel circumference "
+                        f"({RATIO_RANGE[0]:g} to {RATIO_RANGE[1]:g}, default %(default)s)")
+    g.add_argument("--force", type=int, default=20,
+                   help="ratchet force in percent, 1 to 100; 0 = free-spin "
                         "(default %(default)s)")
-    g.add_argument("--curve", type=parse_curve, default="0:20", metavar="SPEED:FORCE,...",
-                   help="ratchet force by wheel speed, in steps: pairs of rotations per "
-                        "second and force percent, each force applying from its speed up "
-                        "to the next pair's. 0:60,2:20,4:5 is 60%% below 2 rot/s, 20%% from "
-                        "2 to 4, and 5%% above. 0%% is free-spin. One pair is a constant "
-                        "force "
-                        "(default %(default)s)")
-    g.add_argument("--cooloff", type=float, default=200.0, metavar="MS",
-                   help="after the force is raised it can't be lowered for this many ms, "
-                        "and after it is lowered it can't be raised, so a speed reading "
-                        "wobbling around a step can't flip the force back and forth. "
-                        "Changes in the same direction aren't delayed. When the wait is "
-                        "over, the force is brought into line with the wheel's speed by "
-                        f"then ({COOLOFF_RANGE[0]} to {COOLOFF_RANGE[1]}, default "
-                        "%(default)s)")
     g.add_argument("--invert", action="store_true",
                    help="scroll opposite to the system's natural-scrolling setting")
     g.add_argument("--ui", action="store_true",
-                   help="show a small always-on-top window with the curve as an editable "
-                        "graph, checkboxes for the other settings, and live wheel statistics")
+                   help="show a small always-on-top window with a list of the mice to pick "
+                        "from, sliders for the ratio, the force and the smoothing, checkboxes for the other settings, and live "
+                        "wheel statistics")
 
     g = s.add_argument_group("system tuning and debugging")
     g.add_argument("--no-settle", action="store_true",
@@ -961,7 +758,8 @@ def add_parser(sub) -> None:
                         "rocking is normally absorbed so the page doesn't twitch; this "
                         "passes it through")
     g.add_argument("--smooth", type=float, default=12.0,
-                   help="output smoothing time constant in ms; 0 = off (default %(default)s)")
+                   help="output smoothing time constant in ms; 0 = off "
+                        f"({SMOOTH_RANGE[0]} to {SMOOTH_RANGE[1]}, default %(default)s)")
     g.add_argument("--dry-run", action="store_true",
                    help="print the scroll events instead of posting them")
     g.add_argument("--verbose", action="store_true",
