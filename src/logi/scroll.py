@@ -45,7 +45,7 @@ END_TIMEOUT = 0.10      # no wheel input for this long -> gesture ended
 
 SPEED_WINDOW = 0.15     # the wheel's speed is measured over about this long (seconds)
 BUNCH = 0.003           # reports closer together than this arrived as one radio packet
-SMOOTH_RANGE = (0, 100)  # least and most output smoothing the slider and flag allow (ms)
+SMOOTH_RANGE = (0, 500)  # least and most output smoothing the slider and flag allow (ms)
 TRAIL_RANGE = (1, 20)   # likewise for how far the page may trail the wheel (mm)
 FLOOR_RANGE = (0, 30)   # and for the least smoothing the trail limit may cut down to (ms)
 SMOOTH_RISE = 0.15      # how gradually the smoothing lengthens again as the wheel slows (seconds)
@@ -282,9 +282,9 @@ class Wheel:
         self.force = force  # ratchet force in percent; 0 = free-spin
         self.force_sent = 0.0  # when the force was last changed
         self.hires_index = dev.get_feature(F_HIRES_WHEEL)[0]
-        # Older mice (MX Master 3S) have SmartShift, with get = fn 0 and set = fn 1. Newer
-        # ones (MX Master 4, MX Anywhere 3S) have SmartShift Enhanced, where fn 0 is
-        # capabilities and get/set move up one.
+        # The MX Master 3S has SmartShift, with get = fn 0 and set = fn 1 and no force
+        # setting. The MX Master 4 and MX Anywhere 3S have SmartShift Enhanced, where
+        # fn 0 is capabilities and get/set move up one.
         if dev.get_feature(F_SMARTSHIFT):
             self.smart, self.smart_get, self.smart_set = F_SMARTSHIFT, 0, 1
         elif dev.get_feature(F_SMARTSHIFT_ENH):
@@ -437,6 +437,7 @@ class Settings:
         self.mice: list[str] = []   # names of the usable mice found at the last scan
         self.rescan = False         # set by the UI to have the controller look for mice again
         self.status = "looking for mice..."  # what the controller is doing, for the UI
+        self.tunable = True         # whether the mouse in use can set its ratchet force, likewise
 
 
 def speed_between(samples, t0: float, t1: float) -> float:
@@ -656,11 +657,13 @@ def control(args, poster, settings: Settings, stop: threading.Event) -> None:
                 stop.wait(1.0)
                 continue
             waiting = False
-            settings.device, settings.status = dev.name, "connected"
+            settings.device = dev.name
             try:
                 wheel = Wheel(dev, settings.force)
                 wheel.configure()
-                print(f"# {dev.name}: {wheel.describe()}")
+                settings.tunable, settings.status = wheel.tunable, "connected"
+                print(f"# {dev.name}: {wheel.describe()}"
+                      + ("" if wheel.tunable else "; this mouse's ratchet is only on or off"))
                 print(f"# {wheel.multiplier} counts/notch x {wheel.ratchets} notches = "
                       f"{wheel.counts_per_rotation} counts/rotation; "
                       f"direction={'natural' if natural else 'traditional'}; ctrl-c to stop")
@@ -740,6 +743,8 @@ class Panel:
             ttk.Scale(row, variable=var, from_=low, to=high, length=210,
                       command=lambda _: self.changed()).grid(row=at, column=1, padx=10)
             ttk.Label(row, textvariable=text, width=9).grid(row=at, column=2, sticky="w")
+        self.tunable = True  # whether the force slider sets a force, or just ratchet on/off
+        self.tuned = settings.force  # the force to go back to on a mouse that can set it
         self.settle = tk.BooleanVar(value=settings.settle)
         ttk.Checkbutton(frame, text="Absorb the wheel settling into a notch",
                         variable=self.settle, command=self.changed).grid(
@@ -758,8 +763,12 @@ class Panel:
         s = self.settings
         s.ratio = round(self.ratio.get() / 0.05) * 0.05
         self.ratio_text.set(f"\u00d7{s.ratio:.2f}")
+        if not self.tunable:
+            # A mouse whose ratchet is only on or off: the slider has just its two ends.
+            self.force.set(100 if self.force.get() >= 50 else 0)
         s.force = round(self.force.get())
-        self.force_text.set(f"{s.force}%" if s.force else "free-spin")
+        self.force_text.set("free-spin" if not s.force else
+                            f"{s.force}%" if self.tunable else "ratchet")
         s.smooth = round(self.smooth.get()) / 1000
         self.smooth_text.set(f"{s.smooth * 1000:.0f} ms" if s.smooth else "off")
         trail = round(self.trail.get() * 2) / 2  # steps of half a millimetre
@@ -791,6 +800,16 @@ class Panel:
                 names.append(s.device)  # picked, but asleep or away: still on the list
             self.mice.configure(values=names)
             self.mouse.set(s.device or "")
+        # On a mouse whose ratchet is only on or off the force slider has two positions;
+        # the force set before is kept for when a mouse that can set it is back.
+        if s.tunable != self.tunable:
+            self.tunable = s.tunable
+            if s.tunable:
+                self.force.set(self.tuned)
+            else:
+                self.tuned = s.force
+                self.force.set(100 if s.force else 0)
+            self.changed()
         self.stats.set(f"{s.status}\n"
                        f"wheel speed    {st.speed:5.1f} rot/s\n"
                        f"smoothing      {s.smooth_now * 1000:5.0f} ms now\n"
@@ -839,8 +858,9 @@ def add_parser(sub) -> None:
                         "rim; 1 = a full rotation scrolls one wheel circumference "
                         f"({RATIO_RANGE[0]:g} to {RATIO_RANGE[1]:g}, default %(default)s)")
     g.add_argument("--force", type=int, default=20,
-                   help="ratchet force in percent, 1 to 100; 0 = free-spin "
-                        "(default %(default)s)")
+                   help="ratchet force in percent, 1 to 100; 0 = free-spin. On a mouse "
+                        "whose ratchet is only on or off (MX Master 3S) any value above 0 "
+                        "is on (default %(default)s)")
     g.add_argument("--invert", action="store_true",
                    help="scroll opposite to the system's natural-scrolling setting")
     g.add_argument("--ui", action="store_true",
