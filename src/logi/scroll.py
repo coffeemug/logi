@@ -12,7 +12,8 @@ the wheel stops, the page stops.
 The wheel is ratcheted at a set force (--force), or free-spinning at 0.
 
 With --ui a small always-on-top window has a list of the mice to pick from,
-sliders for the ratio, the force and the smoothing, and shows live wheel statistics.
+sliders for the ratio, the force, the smoothing, the trail limit and its
+floor, and shows live wheel statistics.
 """
 
 from __future__ import annotations
@@ -45,6 +46,11 @@ END_TIMEOUT = 0.10      # no wheel input for this long -> gesture ended
 SPEED_WINDOW = 0.15     # the wheel's speed is measured over about this long (seconds)
 BUNCH = 0.003           # reports closer together than this arrived as one radio packet
 SMOOTH_RANGE = (0, 100)  # least and most output smoothing the slider and flag allow (ms)
+TRAIL_RANGE = (1, 20)   # likewise for how far the page may trail the wheel (mm)
+FLOOR_RANGE = (0, 30)   # and for the least smoothing the trail limit may cut down to (ms)
+SMOOTH_RISE = 0.15      # how gradually the smoothing lengthens again as the wheel slows (seconds)
+QUICK_WINDOW = 0.04     # a quick reading of the wheel's speed looks back this far (seconds)
+QUICK_MARGIN = 1.3      # and is believed over the steady one when it is this many times it
 RATIO_RANGE = (0.1, 5.0)  # likewise for the gear ratio
 REVERSAL = 3             # wheel counts the other way that make a change of direction
 FORCE_PAUSE = 0.03      # a force command is sent at most this often (seconds)
@@ -169,6 +175,8 @@ class Scroller:
         # mm_per_count is at ratio 1; settings.ratio and settings.smooth can change while running.
         self.settings, self.sign = settings, sign
         self.pending = 0.0     # pixels accepted but not yet emitted
+        self.speed = 0.0       # the wheel's speed now, in counts per second; set by the caller
+        self.smooth = 0.0      # the smoothing in effect now (seconds); 0 = not yet worked out
         self.against = 0       # wheel counts now running against what is pending
         self.turned = 0.0      # and the pixels they came to
         self.carry = 0.0       # sub-pixel remainder
@@ -205,7 +213,7 @@ class Scroller:
     def tick(self, now: float) -> None:
         dt, self.last_tick = min(now - self.last_tick, 0.1), now
         idle = now - self.last_input > END_TIMEOUT
-        smooth = self.settings.smooth
+        smooth = self.adapt(dt)
         if smooth <= 0:
             out = self.pending
         elif not idle:
@@ -227,7 +235,41 @@ class Scroller:
             if self.active:
                 self.poster.post(0, ScrollPoster.PHASE_ENDED)
             self.active = False
-            self.pending = self.carry = 0.0
+            self.pending = self.carry = self.smooth = 0.0
+        self.settings.smooth_now = self.smooth or self.settings.smooth
+        self.settings.trailing = abs(self.pending) / self.points_per_mm
+
+    def adapt(self, dt: float) -> float:
+        """The smoothing to use now (seconds), which is shorter the faster the wheel.
+
+        The page trails the wheel by its speed x the smoothing. Slow, that is a small
+        distance and the full smoothing applies. Fast, it would be a long one, which
+        shows as the page running on when the wheel stops: so the smoothing is cut to
+        keep the trail within the limit (settings.trail).
+
+        The page's speed is pending / smoothing. When the smoothing shortens, pending
+        is cut in proportion, so the page's speed carries on as it was: without that,
+        what was pending would pour out at the new, faster rate. That distance is
+        given up. When the smoothing lengthens, pending is left alone, so the page
+        slows at once, as the wheel has; and it lengthens gradually, so a wobble in
+        the speed reading doesn't make the page dip.
+        """
+        s = self.settings
+        if s.smooth <= 0:
+            self.smooth = 0.0
+            return 0.0
+        target = s.smooth
+        page_speed = self.speed * self.mm_per_count * s.ratio  # mm/s
+        if s.trail is not None and page_speed > 0:
+            target = min(target, max(s.trail / page_speed, min(s.floor, target)))
+        if self.smooth <= 0:  # a movement just beginning
+            self.smooth = target
+        elif target < self.smooth:
+            self.pending *= target / self.smooth
+            self.smooth = target
+        else:
+            self.smooth += (target - self.smooth) * (1 - math.exp(-dt / SMOOTH_RISE))
+        return self.smooth
 
 
 # ---------------------------------------------------------------- device setup
@@ -380,10 +422,15 @@ class Settings:
     """What can change while running. The UI writes, the controller reads."""
 
     def __init__(self, ratio: float = 1.0, force: int = 20, smooth: float = 0.012,
-                 settle: bool = True):
+                 settle: bool = True, trail: float | None = None,
+                 floor: float = 0.012):
         self.ratio = ratio          # gear ratio from the wheel's rim to the page
         self.force = force          # ratchet force in percent; 0 = free-spin
         self.smooth = smooth        # output smoothing time constant in seconds; 0 = off
+        self.trail = trail          # most the page may trail the wheel, in mm; None = no limit
+        self.floor = floor          # the trail limit never cuts the smoothing below this (seconds)
+        self.smooth_now = smooth    # the smoothing in effect, written by the controller for the UI
+        self.trailing = 0.0         # how far the page trails the wheel now (mm), likewise
         self.settle = settle        # absorb the wheel rocking into a notch when it stops
         self.stats = Stats(1)       # written by the controller for the UI to show
         self.device: str | None = None  # name of the mouse to use; the UI's pick, else the controller's
@@ -439,6 +486,7 @@ class Stats:
         self.counts_per_rotation = counts_per_rotation
         self.recent: deque[tuple[float, int]] = deque()  # (time, counts) of the last half second
         self.speed = 0.0      # now
+        self.quick = 0.0      # now, read over a much shorter time: prompt but jumpy
         # The movement on show: its fastest speed, distance and duration.
         self.peak = self.rotations = self.seconds = 0.0
         # The movement under way. It goes on show only once it is long enough: a
@@ -457,6 +505,8 @@ class Stats:
         while self.recent and self.recent[0][0] <= now - 0.5:
             self.recent.popleft()
         self.speed = (abs(speed_between(self.recent, now - SPEED_WINDOW, now))
+                      / self.counts_per_rotation)
+        self.quick = (abs(speed_between(self.recent, now - QUICK_WINDOW, now))
                       / self.counts_per_rotation)
         if now - self.last <= MOVEMENT_GAP:
             self.now_peak = max(self.now_peak, self.speed)
@@ -510,6 +560,11 @@ def pump(wheel: Wheel, scroller: Scroller, verbose: bool, settings: Settings,
         counts = raw = wheel.read(4 if scroller.busy else 100)
         now = time.monotonic()
         stats.update(raw, now)
+        # The speed the smoothing goes by: the steady reading, unless the quick one says
+        # the wheel is already going much faster (the start of a flick, which the
+        # steady reading is slow to see).
+        fast = stats.quick if stats.quick > QUICK_MARGIN * stats.speed else stats.speed
+        scroller.speed = fast * wheel.counts_per_rotation
         # The force slider: pass a new force on to the mouse, but not on every pixel
         # of a drag.
         if settings.force != wheel.force and now - wheel.force_sent >= FORCE_PAUSE:
@@ -560,12 +615,17 @@ def cmd_scroll(args) -> None:
         sys.exit("--force must be between 0 and 100.")
     if not SMOOTH_RANGE[0] <= args.smooth <= SMOOTH_RANGE[1]:
         sys.exit(f"--smooth must be between {SMOOTH_RANGE[0]} and {SMOOTH_RANGE[1]}.")
+    if args.trail != 0 and not TRAIL_RANGE[0] <= args.trail <= TRAIL_RANGE[1]:
+        sys.exit(f"--trail must be between {TRAIL_RANGE[0]} and {TRAIL_RANGE[1]}, or 0.")
+    if not FLOOR_RANGE[0] <= args.floor <= FLOOR_RANGE[1]:
+        sys.exit(f"--floor must be between {FLOOR_RANGE[0]} and {FLOOR_RANGE[1]}.")
     poster = PrintPoster() if args.dry_run else ScrollPoster()
     if not poster.allowed():
         sys.exit("Not allowed to post input events. Grant your terminal app Accessibility in "
                  "System Settings > Privacy & Security, restart it, and retry.")
     warn_options_plus()
-    settings = Settings(args.ratio, args.force, args.smooth / 1000, not args.no_settle)
+    settings = Settings(args.ratio, args.force, args.smooth / 1000, not args.no_settle,
+                        args.trail or None, args.floor / 1000)
     stop = threading.Event()
     if args.ui:
         run_with_ui(args, poster, settings, stop)
@@ -664,10 +724,17 @@ class Panel:
         self.force = tk.DoubleVar(value=settings.force)
         self.smooth = tk.DoubleVar(value=settings.smooth * 1000)
         self.force_text, self.smooth_text = tk.StringVar(), tk.StringVar()
+        # The trail slider's last step past the range means no limit.
+        self.trail = tk.DoubleVar(value=settings.trail or TRAIL_RANGE[1] + 1)
+        self.trail_text = tk.StringVar()
+        self.floor = tk.DoubleVar(value=settings.floor * 1000)
+        self.floor_text = tk.StringVar()
         self.ratio_text = tk.StringVar()
         sliders = (("Ratio", self.ratio, RATIO_RANGE, self.ratio_text),
                    ("Force", self.force, (0, 100), self.force_text),
-                   ("Smoothing", self.smooth, SMOOTH_RANGE, self.smooth_text))
+                   ("Smoothing", self.smooth, SMOOTH_RANGE, self.smooth_text),
+                   ("Trail", self.trail, (TRAIL_RANGE[0], TRAIL_RANGE[1] + 1), self.trail_text),
+                   ("Floor", self.floor, FLOOR_RANGE, self.floor_text))
         for at, (name, var, (low, high), text) in enumerate(sliders):
             ttk.Label(row, text=name).grid(row=at, column=0, sticky="w", pady=2)
             ttk.Scale(row, variable=var, from_=low, to=high, length=210,
@@ -695,6 +762,11 @@ class Panel:
         self.force_text.set(f"{s.force}%" if s.force else "free-spin")
         s.smooth = round(self.smooth.get()) / 1000
         self.smooth_text.set(f"{s.smooth * 1000:.0f} ms" if s.smooth else "off")
+        trail = round(self.trail.get() * 2) / 2  # steps of half a millimetre
+        s.trail = trail if trail <= TRAIL_RANGE[1] else None
+        self.trail_text.set(f"{s.trail:g} mm" if s.trail else "no limit")
+        s.floor = round(self.floor.get()) / 1000
+        self.floor_text.set(f"{s.floor * 1000:.0f} ms" if s.floor else "none")
         s.settle = self.settle.get()
         self.root.attributes("-topmost", self.on_top.get())
 
@@ -721,6 +793,8 @@ class Panel:
             self.mouse.set(s.device or "")
         self.stats.set(f"{s.status}\n"
                        f"wheel speed    {st.speed:5.1f} rot/s\n"
+                       f"smoothing      {s.smooth_now * 1000:5.0f} ms now\n"
+                       f"page trails by {s.trailing:5.1f} mm\n"
                        f"last movement  {st.peak:5.1f} rot/s peak\n"
                        f"               {st.rotations:5.2f} rotations in {st.seconds:.1f} s")
         self.root.after(33, self.poll)
@@ -750,6 +824,7 @@ def run_with_ui(args, poster, settings: Settings, stop: threading.Event) -> None
         stop.set()
         worker.join()
     print(f"# last settings: --ratio {settings.ratio:g} --force {settings.force} --smooth {settings.smooth * 1000:g}"
+          + f" --trail {settings.trail or 0:g} --floor {settings.floor * 1000:g}"
           + ("" if settings.settle else " --no-settle"))
 
 
@@ -770,7 +845,8 @@ def add_parser(sub) -> None:
                    help="scroll opposite to the system's natural-scrolling setting")
     g.add_argument("--ui", action="store_true",
                    help="show a small always-on-top window with a list of the mice to pick "
-                        "from, sliders for the ratio, the force and the smoothing, checkboxes for the other settings, and live "
+                        "from, sliders for the ratio, the force, the smoothing, the trail "
+                        "limit and its floor, checkboxes for the other settings, and live "
                         "wheel statistics")
 
     g = s.add_argument_group("system tuning and debugging")
@@ -778,6 +854,18 @@ def add_parser(sub) -> None:
                    help="a stopping ratcheted wheel rocks into a notch, and that "
                         "rocking is normally absorbed so the page doesn't twitch; this "
                         "passes it through")
+    g.add_argument("--trail", type=float, default=4.0, metavar="MM",
+                   help="the most the page may trail the wheel, in mm. The page trails by "
+                        "its speed x the smoothing, so when the wheel is fast the smoothing "
+                        "is cut to keep within this: slow scrolling gets all of --smooth, "
+                        "a flick little of it. 0 = no limit, the same smoothing at every "
+                        f"speed ({TRAIL_RANGE[0]} to {TRAIL_RANGE[1]}, default %(default)s)")
+    g.add_argument("--floor", type=float, default=12.0, metavar="MS",
+                   help="the least smoothing --trail may cut down to, in ms. Some is "
+                        "needed to blur the bursts the mouse's radio delivers movement "
+                        "in; but while it holds, a fast wheel's page trails by more than "
+                        f"--trail. 0 = none ({FLOOR_RANGE[0]} to {FLOOR_RANGE[1]}, default "
+                        "%(default)s)")
     g.add_argument("--smooth", type=float, default=12.0,
                    help="output smoothing time constant in ms; 0 = off "
                         f"({SMOOTH_RANGE[0]} to {SMOOTH_RANGE[1]}, default %(default)s)")
