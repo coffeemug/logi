@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build "logi scroll.app" next to this script: a double-clickable app around the
-# release build.
+# release build. It lives in the menu bar and has no Dock icon.
 #
 # The app needs two permissions of its own, in System Settings > Privacy & Security:
 # Input Monitoring (to talk to the mice) and Accessibility (to post scroll events).
@@ -24,6 +24,7 @@ cat > "$app/Contents/Info.plist" <<'EOF'
     <key>CFBundleShortVersionString</key><string>0.1</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

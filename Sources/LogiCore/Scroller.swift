@@ -24,7 +24,12 @@ public final class ScrollPoster: Poster {
 
     /// True if this process may post events (Accessibility permission).
     public func allowed() -> Bool {
-        CGPreflightPostEventAccess() || CGRequestPostEventAccess()
+        CGPreflightPostEventAccess()
+    }
+
+    /// Have the system ask the user to allow it. The answer comes later: see allowed().
+    public func ask() {
+        _ = CGRequestPostEventAccess()
     }
 
     public func post(pixels: Int, phase: Phase) {

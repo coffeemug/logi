@@ -105,12 +105,19 @@ final class PanelModel: ObservableObject {
         last = general
     }
 
+    /// Keep up with the controller, while the window is open.
     func start() {
+        stop()
         last = apply()
         poll()
         let timer = Timer(timeInterval: 0.033, repeats: true) { [weak self] _ in self?.poll() }
         RunLoop.main.add(timer, forMode: .common)  // also while a slider is being dragged
         self.timer = timer
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
     }
 
     /// What the General page says, as settings.

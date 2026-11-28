@@ -62,8 +62,35 @@ final class PanelTests: XCTestCase {
         XCTAssertEqual(model.trailText, "2.5 mm")
     }
 
-    /// Draws each page into LOGI_SHOTS, if that is set, to be looked at.
+    /// Draws each page into LOGI_SHOTS, if that is set, to be looked at; and the menu's
+    /// first row.
     func testPagesDraw() throws {
+        let row = SwitchRow()
+        row.show(on: true, summary: "MX Master 3S")
+        row.layoutSubtreeIfNeeded()
+        let rowImage = try XCTUnwrap(row.bitmapImageRepForCachingDisplay(in: row.bounds))
+        row.cacheDisplay(in: row.bounds, to: rowImage)
+        if let folder = ProcessInfo.processInfo.environment["LOGI_SHOTS"] {
+            try rowImage.representation(using: .png, properties: [:])?
+                .write(to: URL(fileURLWithPath: folder).appendingPathComponent("menu row.png"))
+        }
+
+        // The window that asks for the permission.
+        for (name, given) in [("permission", false), ("permission, given", true)] {
+            let permissions = Permissions()
+            permissions.accessibility = given
+            let host = NSHostingView(rootView: PermissionsView(permissions: permissions))
+            host.frame = CGRect(origin: .zero, size: host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            XCTAssertGreaterThan(image.pixelsHigh, 100)
+            if let folder = ProcessInfo.processInfo.environment["LOGI_SHOTS"] {
+                try image.representation(using: .png, properties: [:])?
+                    .write(to: URL(fileURLWithPath: folder).appendingPathComponent("\(name).png"))
+            }
+        }
+
         let model = model()
         for page in [PanelModel.generalPage] + model.mice.map(\.id) {
             model.picked = page
