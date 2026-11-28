@@ -84,7 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.delegate = self
         window.center()
         asking = window
-        permissions.granted = { [weak self] in
+        permissions.start = { [weak self] in
             guard let self else { return }
             self.asking = nil  // so that closing it doesn't quit
             window.close()

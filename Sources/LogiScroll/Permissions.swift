@@ -24,7 +24,7 @@ final class Permissions: ObservableObject {
     }
 
     @Published var accessibility = Permissions.accessibility
-    var granted: (() -> Void)?  // called once it is in place
+    var start: (() -> Void)?  // called when Start is pressed, once it is in place
     private var timer: Timer?
 
     /// Watch for the permission being given.
@@ -36,10 +36,9 @@ final class Permissions: ObservableObject {
 
     private func check() {
         if accessibility != Permissions.accessibility { accessibility.toggle() }
-        if accessibility {
+        if accessibility {  // the window shows it, and offers to start
             timer?.invalidate()
             timer = nil
-            granted?()
         }
     }
 
@@ -79,28 +78,40 @@ struct PermissionsView: View {
     @ObservedObject var permissions: Permissions
 
     var body: some View {
+        let done = permissions.accessibility
         VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("logi scroll needs a permission").font(.title3.bold())
+                Text("Switch logi scroll on in the Accessibility list in System Settings, "
+                     + "then start it here.")
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            // The one thing to do: a tick once it is done.
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: permissions.accessibility ? "checkmark.circle.fill"
-                                                            : "hand.raised.circle")
-                    .font(.system(size: 30))
-                    .foregroundColor(permissions.accessibility ? .green : .primary)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("logi scroll needs the Accessibility permission").font(.headline)
-                    Text("It scrolls the page for the mouse's wheel, and macOS only lets an "
-                         + "app do that with this permission. Switch logi scroll on in the "
-                         + "Accessibility list in System Settings; it starts by itself once "
-                         + "that is done.")
+                Image(systemName: done ? "checkmark.circle.fill" : "accessibility")
+                    .font(.system(size: 24))
+                    .foregroundColor(done ? .green : .primary)
+                    .frame(width: 28)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Accessibility").font(.headline)
+                    Text("Lets logi scroll scroll the page for the mouse's wheel.")
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                Spacer(minLength: 12)
+                // Always there, so the text beside it doesn't rewrap when it appears.
+                Text("Allowed").foregroundColor(.secondary).opacity(done ? 1 : 0)
             }
             HStack {
                 Spacer()
-                Button("Quit") { NSApp.terminate(nil) }
-                Button("Allow\u{2026}", action: permissions.allow)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(permissions.accessibility)
+                if done {
+                    Button("Start") { permissions.start?() }
+                        .keyboardShortcut(.defaultAction)
+                } else {
+                    Button("Allow", action: permissions.allow)
+                        .keyboardShortcut(.defaultAction)
+                }
             }
         }
         .padding(22)
