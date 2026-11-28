@@ -1,0 +1,194 @@
+// Turning wheel counts into scroll events: the event output, the display's
+// density, and the scroller between them.
+
+import CoreGraphics
+import Foundation
+
+let tick = 1.0 / 120        // emit cadence while scrolling (seconds)
+let endTimeout = 0.10       // no wheel input for this long -> gesture ended
+let smoothRise = 0.15       // how gradually the smoothing lengthens again as the wheel slows (seconds)
+let reversal = 3            // wheel counts the other way that make a change of direction
+
+public enum Phase: Int {
+    case began = 1, changed = 2, ended = 4
+}
+
+/// Where scroll events go.
+public protocol Poster {
+    func post(pixels: Int, phase: Phase)
+}
+
+/// Posts trackpad-like scroll events through CoreGraphics.
+public final class ScrollPoster: Poster {
+    public init() {}
+
+    /// True if this process may post events (Accessibility permission).
+    public func allowed() -> Bool {
+        CGPreflightPostEventAccess() || CGRequestPostEventAccess()
+    }
+
+    public func post(pixels: Int, phase: Phase) {
+        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                  wheel1: Int32(pixels), wheel2: 0, wheel3: 0) else { return }
+        event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+        event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+        // Carry held modifiers so cmd/ctrl/shift + scroll keep working.
+        event.flags = CGEventSource.flagsState(.combinedSessionState)
+        event.post(tap: .cghidEventTap)
+    }
+}
+
+/// The physical density of a display.
+public protocol Density {
+    func pointsPerMM() -> Double
+}
+
+/// Physical density of the display under the pointer.
+public final class Screen: Density {
+    static let fallback = 5.0  // points per mm (~127 pt/inch) when a display reports no size
+
+    public init() {}
+
+    /// Scroll events are measured in points, so this is points (not raw pixels).
+    public func pointsPerMM() -> Double {
+        var display = CGMainDisplayID()
+        if let event = CGEvent(source: nil) {
+            var found: CGDirectDisplayID = 0
+            var count: UInt32 = 0
+            if CGGetDisplaysWithPoint(event.location, 1, &found, &count) == .success && count > 0 {
+                display = found
+            }
+        }
+        let widthMM = CGDisplayScreenSize(display).width
+        if widthMM <= 0 { return Screen.fallback }
+        return Double(CGDisplayPixelsWide(display)) / Double(widthMM)
+    }
+}
+
+/// Converts wheel counts into phased pixel scroll events, through the gear.
+public final class Scroller {
+    private let poster: Poster
+    private let screen: Density
+    private let mmPerCount: Double  // at ratio 1; the ratio and the smoothing can change while running
+    private var pointsPerMM: Double
+    private let settings: Settings
+    private let sign: Double
+    private var pending = 0.0     // pixels accepted but not yet emitted
+    public var speed = 0.0        // the wheel's speed now, in counts per second; set by the caller
+    private var smooth = 0.0      // the smoothing in effect now (seconds); 0 = not yet worked out
+    private var against = 0       // wheel counts now running against what is pending
+    private var turned = 0.0      // and the pixels they came to
+    private var carry = 0.0       // sub-pixel remainder
+    private var active = false    // inside a began..ended gesture
+    private var lastInput = 0.0
+    public var lastTick = 0.0
+
+    public init(poster: Poster, screen: Density, mmPerCount: Double, settings: Settings, sign: Int) {
+        self.poster = poster
+        self.screen = screen
+        self.mmPerCount = mmPerCount
+        self.pointsPerMM = screen.pointsPerMM()
+        self.settings = settings
+        self.sign = Double(sign)
+    }
+
+    public var busy: Bool { active || pending != 0.0 }
+
+    public func wheel(_ counts: Int, now: Double) {
+        lastInput = now
+        if !busy {
+            // New gesture: the pointer may have moved to a display of another density.
+            pointsPerMM = screen.pointsPerMM()
+        }
+        let general = settings.general
+        let sign = general.invert ? -self.sign : self.sign
+        var pixels = sign * Double(counts) * mmPerCount * general.ratio * pointsPerMM
+        // The wheel has turned round when it has gone a few counts against what the
+        // smoothing still owes the page. What is owed is then dropped, so the page turns
+        // at once and doesn't first run on the old way. A count or two the wrong way
+        // is a wobble of the finger, and must not empty the pool.
+        if pixels * pending < 0 {
+            against += abs(counts)
+            turned += pixels
+            if against >= reversal {
+                (pending, carry, pixels) = (0.0, 0.0, turned)
+                (against, turned) = (0, 0.0)
+            }
+        } else {
+            (against, turned) = (0, 0.0)
+        }
+        pending += pixels
+    }
+
+    public func tick(now: Double) {
+        let dt = min(now - lastTick, 0.1)
+        lastTick = now
+        let general = settings.general
+        let idle = now - lastInput > endTimeout
+        let smooth = adapt(dt, general)
+        let out: Double
+        if smooth <= 0 {
+            out = pending
+        } else if !idle {
+            out = pending * (1 - exp(-dt / smooth))
+        } else {
+            // The wheel has stopped: what the smoothing still owes the page is dropped.
+            // Paying it out now would be a jump, and paying it out gradually would
+            // keep the page moving after the wheel.
+            out = 0.0
+        }
+        pending -= out
+        carry += out
+        let pixels = Int(carry)  // towards zero
+        carry -= Double(pixels)
+        if pixels != 0 {
+            poster.post(pixels: pixels, phase: active ? .changed : .began)
+            active = true
+        }
+        if idle {
+            if active {
+                poster.post(pixels: 0, phase: .ended)
+            }
+            active = false
+            pending = 0.0
+            carry = 0.0
+            self.smooth = 0.0
+        }
+        settings.setLive(smoothNow: self.smooth != 0 ? self.smooth : general.smoothSeconds,
+                         trailing: abs(pending) / pointsPerMM)
+    }
+
+    /// The smoothing to use now (seconds), which is shorter the faster the wheel.
+    ///
+    /// The page trails the wheel by its speed x the smoothing. Slow, that is a small
+    /// distance and the full smoothing applies. Fast, it would be a long one, which
+    /// shows as the page running on when the wheel stops: so the smoothing is cut to
+    /// keep the trail within the limit (the trail setting).
+    ///
+    /// The page's speed is pending / smoothing. When the smoothing shortens, pending
+    /// is cut in proportion, so the page's speed carries on as it was: without that,
+    /// what was pending would pour out at the new, faster rate. That distance is
+    /// given up. When the smoothing lengthens, pending is left alone, so the page
+    /// slows at once, as the wheel has; and it lengthens gradually, so a wobble in
+    /// the speed reading doesn't make the page dip.
+    private func adapt(_ dt: Double, _ s: General) -> Double {
+        if s.smoothSeconds <= 0 {
+            smooth = 0.0
+            return 0.0
+        }
+        var target = s.smoothSeconds
+        let pageSpeed = speed * mmPerCount * s.ratio  // mm/s
+        if let trail = s.trailLimit, pageSpeed > 0 {
+            target = min(target, max(trail / pageSpeed, min(s.floorSeconds, target)))
+        }
+        if smooth <= 0 {  // a movement just beginning
+            smooth = target
+        } else if target < smooth {
+            pending *= target / smooth
+            smooth = target
+        } else {
+            smooth += (target - smooth) * (1 - exp(-dt / smoothRise))
+        }
+        return smooth
+    }
+}

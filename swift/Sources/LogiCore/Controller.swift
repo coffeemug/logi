@@ -1,0 +1,238 @@
+// The controller: finds mice as they come and go, and drives each one's wheel on a
+// thread of its own.
+
+import Foundation
+
+let forcePause = 0.03      // a settings command is sent to a mouse at most this often (seconds)
+let scanEvery = 2.0        // how often to look for mice that have turned up (seconds)
+let retrySilent = 3.0      // when to try a device again that was silent or lost (seconds)
+let retryUnusable = 60.0   // and one that answered but has no wheel this can drive
+
+/// The work done for each report read from a wheel, or each time none came: keeps
+/// the wheel's speed, and runs the scroller.
+public final class Pump {
+    public let stats: Stats
+    private let scroller: Scroller
+    private let countsPerRotation: Double
+
+    public init(scroller: Scroller, countsPerRotation: Int) {
+        self.scroller = scroller
+        self.countsPerRotation = Double(countsPerRotation)
+        stats = Stats(countsPerRotation: countsPerRotation)
+    }
+
+    /// How long to wait for the next report: briefly while scrolling, so the scroller
+    /// keeps its cadence.
+    public var wait: Double { scroller.busy ? 0.004 : 0.1 }
+
+    /// counts: the wheel movement just read, if any.
+    public func step(_ counts: Int?, now: Double) {
+        stats.update(counts, now: now)
+        // The speed the smoothing goes by: the steady reading, unless the quick one says
+        // the wheel is already going much faster (the start of a flick, which the
+        // steady reading is slow to see).
+        let fast = stats.quick > quickMargin * stats.speed ? stats.quick : stats.speed
+        scroller.speed = fast * countsPerRotation
+        if let counts, counts != 0 {
+            if !scroller.busy {
+                scroller.lastTick = now
+            }
+            scroller.wheel(counts, now: now)
+        }
+        if scroller.busy && now - scroller.lastTick >= tick {
+            scroller.tick(now: now)
+        }
+    }
+}
+
+/// Lets threads be told to stop, and wait to be.
+final class StopFlag: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var stopped = false
+
+    var isSet: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return stopped
+    }
+
+    func set() {
+        condition.lock()
+        stopped = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// Wait until told to stop, or for so many seconds.
+    func wait(_ seconds: Double) {
+        let until = Date(timeIntervalSinceNow: seconds)
+        condition.lock()
+        while !stopped && condition.wait(until: until) {}
+        condition.unlock()
+    }
+}
+
+/// Drives every usable mouse, as they come and go, from start() until shutdown().
+public final class Controller: @unchecked Sendable {
+    public let settings: Settings
+    private let poster: Poster
+    private let screen: Density
+    private let stop = StopFlag()
+    private let lock = NSLock()
+    private var driving: Set<UInt64> = []   // devices with a thread now
+    private var retry: [UInt64: Double] = [:]  // by device: not to be tried again before this time
+    private let threads = DispatchGroup()
+
+    public init(settings: Settings, poster: Poster, screen: Density = Screen()) {
+        self.settings = settings
+        self.poster = poster
+        self.screen = screen
+    }
+
+    public func start() {
+        threads.enter()
+        Thread { [self] in
+            control()
+            threads.leave()
+        }.start()
+    }
+
+    /// Stop, and wait a while for the wheels to be handed back.
+    public func shutdown() {
+        stop.set()
+        _ = threads.wait(timeout: .now() + 5)
+    }
+
+    private func control() {
+        let natural = systemNaturalScrolling()  // the invert setting turns it round
+        let sign = natural ? -1 : 1
+        print("# system scrolling is \(natural ? "natural" : "traditional")")
+        while !stop.isSet {
+            let now = monotonic()
+            for info in enumerateHIDPP() {
+                lock.lock()
+                let skip = driving.contains(info.id) || (retry[info.id] ?? 0) > now
+                if !skip {
+                    driving.insert(info.id)
+                    retry[info.id] = now + retrySilent
+                }
+                lock.unlock()
+                if skip { continue }
+                threads.enter()
+                Thread { [self] in
+                    drive(info, sign: sign)
+                    lock.lock()
+                    driving.remove(info.id)
+                    lock.unlock()
+                    threads.leave()
+                }.start()
+            }
+            stop.wait(scanEvery)
+        }
+    }
+
+    private func retryLater(_ id: UInt64) {
+        lock.lock()
+        retry[id] = monotonic() + retryUnusable
+        lock.unlock()
+    }
+
+    /// One device's thread: if it is a mouse this can drive, drive it until stopped or
+    /// it goes away.
+    private func drive(_ info: HIDInfo, sign: Int) {
+        guard let handle = try? HIDHandle(id: info.id) else { return }
+        defer { handle.close() }
+        var mouse: Mouse?
+        defer {
+            if let mouse { settings.detach(mouse) }
+        }
+        do {
+            let (found, answered) = try openMouse(handle, info)
+            guard let dev = found else {
+                if answered { retryLater(info.id) }  // not a mouse for this
+                return
+            }
+            let wheel = try Wheel(dev)
+            mouse = settings.attach(wheel)
+            guard let mouse else {
+                retryLater(info.id)  // that mouse is being driven already
+                return
+            }
+            try wheel.configure()
+            print("# \(dev.name): \(try wheel.describe())"
+                  + (wheel.tunable ? "" : "; this mouse's ratchet is only on or off"))
+            print("# \(dev.name): \(wheel.multiplier) counts/notch x \(wheel.ratchets) notches = "
+                  + "\(wheel.countsPerRotation) counts/rotation; wheel \(wheel.diameterMM) mm "
+                  + String(format: "across, %.1f mm around", wheel.circumferenceMM))
+            let scroller = Scroller(poster: poster, screen: screen,
+                                    mmPerCount: wheel.circumferenceMM / Double(wheel.countsPerRotation),
+                                    settings: settings, sign: sign)
+            try pump(wheel, scroller, mouse)
+            release(wheel)  // stopped: hand the wheel back
+        } catch {
+            if let mouse {
+                print("lost \(mouse.name) (\(error))")
+            }
+        }
+    }
+
+    /// Read wheel notifications and emit scroll events until stopped or the device
+    /// goes away.
+    private func pump(_ wheel: Wheel, _ scroller: Scroller, _ mouse: Mouse) throws {
+        let pump = Pump(scroller: scroller, countsPerRotation: wheel.countsPerRotation)
+        while !stop.isSet {
+            let counts = try wheel.read(timeout: pump.wait)
+            let now = monotonic()
+            // The window's controls: pass a new setting on to the mouse, one at a time
+            // and not on every pixel of a drag.
+            let (force, hires, dpi) = (mouse.force, mouse.hires, mouse.dpi)
+            if now - wheel.sent >= forcePause {
+                if force != wheel.force {
+                    try wheel.setForce(force, now: now)
+                } else if hires != wheel.hires {
+                    try wheel.setHiRes(hires, now: now)
+                } else if dpi != wheel.dpi, let dpi, dpi != 0 {
+                    try wheel.setDPI(dpi, now: now)
+                }
+            }
+            mouse.saving = wheel.saving(now: now)
+                || (mouse.force, mouse.hires, mouse.dpi) != (wheel.force, wheel.hires, wheel.dpi)
+            pump.step(counts, now: now)
+            // The window shows the mouse that last scrolled.
+            settings.report(pump.stats, mouse: mouse, scrolled: (counts ?? 0) != 0)
+        }
+    }
+
+    /// Hand the wheel's reports back to the OS.
+    private func release(_ wheel: Wheel) {
+        do {
+            try wheel.restore()
+            print("# \(wheel.dev.name) handed back: \(try wheel.describe())")
+        } catch {
+            logWarning("warning: could not hand back \(wheel.dev.name)'s wheel (\(error)). Power-cycle "
+                 + "the mouse if the wheel is unresponsive.")
+        }
+    }
+}
+
+/// True if the system scrolls "naturally" (content follows the fingers).
+public func systemNaturalScrolling() -> Bool {
+    // Unset means natural (the macOS default).
+    (UserDefaults.standard.object(forKey: "com.apple.swipescrolldirection") as? NSNumber)?.boolValue ?? true
+}
+
+/// True if Logi Options+ is running: it also takes the wheel over.
+public func optionsPlusRunning() -> Bool {
+    // Match the agent binary itself: the updater daemon lives inside the agent's
+    // .app bundle, so a looser pattern matches its path too.
+    let pgrep = Process()
+    pgrep.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+    pgrep.arguments = ["-q", "-f", "MacOS/logioptionsplus_agent"]
+    do {
+        try pgrep.run()
+    } catch {
+        return false
+    }
+    pgrep.waitUntilExit()
+    return pgrep.terminationStatus == 0
+}

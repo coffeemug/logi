@@ -1,0 +1,85 @@
+import AppKit
+import LogiCore
+import SwiftUI
+import XCTest
+@testable import LogiScroll
+
+/// The window's pages, with mice that aren't there.
+final class PanelTests: XCTestCase {
+    private func model() -> PanelModel {
+        let settings = LogiCore.Settings()
+        // An MX Master 3S: the ratchet is only on or off, and the DPI can be set.
+        settings.attach(Mouse(name: "MX Master 3S", tunable: false,
+                              dpis: Array(stride(from: 200, through: 8000, by: 50)),
+                              force: 100, hires: false, dpi: 1500))
+        // A mouse whose force can be set, and whose DPI can't.
+        settings.attach(Mouse(name: "MX Anywhere 3S", tunable: true, dpis: [],
+                              force: 40, hires: true, dpi: nil))
+        let model = PanelModel(settings: settings)
+        model.start()
+        return model
+    }
+
+    func testAMousePageShowsWhatTheMouseHas() {
+        let model = model()
+        XCTAssertEqual(model.mice.map(\.id), ["MX Anywhere 3S", "MX Master 3S"])  // in name order
+        let master = model.mice[1], anywhere = model.mice[0]
+        XCTAssertEqual(master.forceText, "ratchet")
+        XCTAssertEqual(master.dpiValue, 1500)
+        XCTAssertEqual(anywhere.forceText, "40%")
+
+        // The ratchet that is only on or off: the slider has just its two ends.
+        master.force = 30
+        master.forceChanged()
+        XCTAssertEqual(master.force, 0)
+        XCTAssertEqual(master.forceText, "free-spin")
+        XCTAssertEqual(master.mouse.force, 0)
+        XCTAssertTrue(master.mouse.saving)
+        master.poll()
+        XCTAssertEqual(master.note, "Saving\u{2026}")
+
+        master.dpiAt = 20
+        master.dpiChanged()
+        XCTAssertEqual(master.mouse.dpi, 1200)
+        anywhere.hires = false
+        anywhere.hiresChanged()
+        XCTAssertFalse(anywhere.mouse.hires)
+    }
+
+    func testTheGeneralPageSetsTheSettings() {
+        let model = model()
+        model.ratio = 1.83
+        model.smooth = 99.6
+        model.trail = 20.8  // the slider's last step: no limit
+        model.invert = true
+        model.changed()
+        var expected = General()
+        (expected.ratio, expected.smooth, expected.trail, expected.invert) = (1.85, 100, 0, true)
+        XCTAssertEqual(model.settings.general, expected)
+        XCTAssertEqual(model.ratioText, "\u{00d7}1.85")
+        XCTAssertEqual(model.trailText, "no limit")
+        model.trail = 2.4
+        XCTAssertEqual(model.trailText, "2.5 mm")
+    }
+
+    /// Draws each page into LOGI_SHOTS, if that is set, to be looked at.
+    func testPagesDraw() throws {
+        let model = model()
+        for page in [PanelModel.generalPage] + model.mice.map(\.id) {
+            model.picked = page
+            let host = NSHostingView(rootView: PanelView(model: model))
+            let window = NSWindow(contentRect: CGRect(origin: .zero, size: host.fittingSize),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+            let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            XCTAssertGreaterThan(image.pixelsWide, 400)
+            if let folder = ProcessInfo.processInfo.environment["LOGI_SHOTS"] {
+                try image.representation(using: .png, properties: [:])?
+                    .write(to: URL(fileURLWithPath: folder).appendingPathComponent("\(page).png"))
+            }
+        }
+    }
+}
