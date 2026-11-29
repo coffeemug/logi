@@ -15,20 +15,25 @@ final class MousePage: ObservableObject, Identifiable {
     @Published var dpiAt: Double  // the place of the DPI in the mouse's list of them
     @Published var note = ""
     private var shownUntil = 0.0
+    private let store: Store
 
     var id: String { mouse.name }
 
-    init(_ mouse: Mouse) {
+    init(_ mouse: Mouse, store: Store) {
         self.mouse = mouse
+        self.store = store
         force = Double(mouse.force)
         hires = mouse.hires
         dpiAt = Double(mouse.dpi.flatMap { mouse.dpis.firstIndex(of: $0) } ?? 0)
         forceChanged()
     }
 
-    private func saving() {
+    /// A setting was changed: it goes to the mouse, and is kept for when the mouse
+    /// has forgotten it.
+    private func saving(_ change: [String: Any]) {
         mouse.saving = true  // the mouse's thread sends the change to the mouse
         shownUntil = monotonic() + savingShown
+        store.saveMouse(mouse.id, name: mouse.name, change)
     }
 
     var forceValue: Int { Int(force.rounded()) }
@@ -44,14 +49,14 @@ final class MousePage: ObservableObject, Identifiable {
         }
         if mouse.force != forceValue {
             mouse.force = forceValue
-            saving()
+            saving(["force": forceValue])
         }
     }
 
     func hiresChanged() {
         if mouse.hires != hires {
             mouse.hires = hires
-            saving()
+            saving(["hires": hires])
         }
     }
 
@@ -62,7 +67,7 @@ final class MousePage: ObservableObject, Identifiable {
     func dpiChanged() {
         if mouse.dpi != dpiValue {
             mouse.dpi = dpiValue
-            saving()
+            saving(["dpi": dpiValue])
         }
     }
 
@@ -164,7 +169,7 @@ final class PanelModel: ObservableObject {
             self.version = version
             var pages = mice.filter { now[$0.mouse.name] === $0.mouse }
             for (name, mouse) in now where !pages.contains(where: { $0.mouse.name == name }) {
-                pages.append(MousePage(mouse))
+                pages.append(MousePage(mouse, store: settings.store))
             }
             mice = pages.sorted { $0.mouse.name < $1.mouse.name }
             if picked != PanelModel.generalPage && !mice.contains(where: { $0.id == picked }) {

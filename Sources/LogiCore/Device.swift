@@ -7,6 +7,7 @@ let longLength = 20
 let softwareID: UInt8 = 0x0B  // any non-zero nibble; lets us tell replies from notifications
 
 let rootIndex: UInt8 = 0x00
+let featureDeviceInfo = 0x0003
 let featureDeviceName = 0x0005
 let featureSmartShift = 0x2110
 let featureSmartShiftEnhanced = 0x2111

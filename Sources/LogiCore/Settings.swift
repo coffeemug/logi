@@ -57,8 +57,11 @@ public struct General: Equatable {
     }
 }
 
-/// The settings file: {"general": {...}}. Only the general settings are kept; a
-/// mouse's own are kept by the mouse. path nil = keep nothing (for tests).
+/// The settings file: {"general": {...}, "mice": {unit ID: {name, force, hires, dpi}}}.
+///
+/// A mouse forgets its own settings when it sleeps or is switched off, so they are
+/// kept here, under the ID that is that one mouse's own, and put back when it
+/// connects. path nil = keep nothing (for tests).
 public final class Store {
     public static let standard =
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/logi/scroll.json")
@@ -101,15 +104,43 @@ public final class Store {
 
     /// Save changes to the general settings.
     public func save(_ changes: [String: Any]) {
+        write { data in
+            var general = data["general"] as? [String: Any] ?? [:]
+            general.merge(changes) { _, new in new }
+            data["general"] = general
+        }
+    }
+
+    /// The settings kept for a mouse, by its ID; nil if it hasn't been seen before.
+    public func mouse(_ id: String) -> [String: Any]? {
+        (read()["mice"] as? [String: Any])?[id] as? [String: Any]
+    }
+
+    /// Save changes to a mouse's settings. Its name is kept with them, for whoever
+    /// reads the file.
+    public func saveMouse(_ id: String, name: String, _ changes: [String: Any]) {
+        write { data in
+            var mice = data["mice"] as? [String: Any] ?? [:]
+            var mouse = mice[id] as? [String: Any] ?? [:]
+            mouse.merge(changes) { _, new in new }
+            mouse["name"] = name
+            mice[id] = mouse
+            data["mice"] = mice
+        }
+    }
+
+    private func write(_ change: (inout [String: Any]) -> Void) {
         guard let path else { return }
         lock.lock()
         defer { lock.unlock() }
         var data = read()
-        var general = data["general"] as? [String: Any] ?? [:]
-        general.merge(changes) { _, new in new }
-        data["general"] = general
-        // Left by versions that kept each mouse's settings here; the mice keep their own now.
-        data["mice"] = nil
+        change(&data)
+        // Entries left by early versions, which kept other things under each mouse's
+        // name, have no name of their own inside.
+        if let mice = data["mice"] as? [String: Any] {
+            let ours = mice.filter { ($0.value as? [String: Any])?["name"] != nil }
+            data["mice"] = ours.isEmpty ? nil : ours
+        }
         do {
             try FileManager.default.createDirectory(at: path.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
@@ -123,11 +154,11 @@ public final class Store {
     }
 }
 
-/// One connected mouse: its own settings, as read from the mouse when it was found,
-/// which the window changes and the mouse's thread sends to the mouse; and what the
-/// mouse can do.
+/// One connected mouse: its own settings, which the window changes and the mouse's
+/// thread sends to the mouse; and what the mouse can do.
 public final class Mouse: @unchecked Sendable {
     public let name: String
+    public let id: String      // what its settings are kept under
     public let tunable: Bool   // the force can be set; else the ratchet is on or off
     public let dpis: [Int]     // the DPI values allowed; none = can't be set
     private let lock = NSLock()
@@ -135,6 +166,7 @@ public final class Mouse: @unchecked Sendable {
 
     init(_ wheel: Wheel) {
         name = wheel.dev.name
+        id = wheel.id
         tunable = wheel.tunable
         dpis = wheel.dpis
         values = (wheel.force, wheel.hires, wheel.dpi, false)
@@ -143,6 +175,7 @@ public final class Mouse: @unchecked Sendable {
     /// For tests and previews: a mouse that isn't there.
     public init(name: String, tunable: Bool, dpis: [Int], force: Int, hires: Bool, dpi: Int?) {
         self.name = name
+        id = name
         self.tunable = tunable
         self.dpis = dpis
         values = (force, hires, dpi, false)

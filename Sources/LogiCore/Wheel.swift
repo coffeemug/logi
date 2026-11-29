@@ -11,6 +11,7 @@ let smartShiftOff: UInt8 = 0xFF  // auto-disengage threshold meaning "never swit
 /// Owns the mouse's wheel configuration for the lifetime of a connection.
 final class Wheel {
     let dev: Device
+    let id: String       // what tells this mouse from every other: its unit ID
     var forceSent = 0.0  // when the force was last changed
     var sent = 0.0       // when any setting was last sent
     private var unconfirmed: [(index: UInt8, function: UInt8)] = []  // settings sent, not yet acknowledged
@@ -56,6 +57,16 @@ final class Wheel {
         countsPerRotation = multiplier * ratchets
         diameterMM = caps[3] != 0 ? Int(caps[3]) : 24  // 0 = not reported; 24 is the MX Master 3S wheel
         circumferenceMM = Double.pi * Double(diameterMM)
+        // The unit ID: four bytes that are this one mouse's own. Its settings are kept
+        // under it. A mouse that won't say goes by its name.
+        var id = dev.name
+        if try dev.feature(featureDeviceInfo) != nil, let info = try? dev.call(featureDeviceInfo, 0) {
+            let unit = info[1...4]
+            if unit.contains(where: { $0 != 0 }) {
+                id = unit.map { String(format: "%02X", $0) }.joined()
+            }
+        }
+        self.id = id
         savedMode = try dev.call(featureHiResWheel, 1)[0]
         // High-resolution reports, or one count per notch: as the mouse has it now.
         hires = savedMode & modeHiRes != 0
@@ -77,6 +88,69 @@ final class Wheel {
         self.dpis = dpis
         self.dpi = dpi
         dpiIndex = dpis.isEmpty ? nil : try dev.feature(featureDPI)
+    }
+
+    /// The settings as the mouse has them now.
+    func state() throws -> (force: Int, hires: Bool, dpi: Int?) {
+        let mode = try dev.call(featureHiResWheel, 1)[0]
+        let smartState = try dev.call(smart, smartGet)
+        let force = smartState[0] == freeSpin ? 0
+            : tunable ? (smartState[2] != 0 ? Int(smartState[2]) : 100) : 100
+        var dpi: Int? = nil
+        if !dpis.isEmpty {
+            let r = try dev.call(featureDPI, 2, [0])
+            dpi = Int(r[1]) << 8 | Int(r[2])
+        }
+        return (force, mode & modeHiRes != 0, dpi)
+    }
+
+    /// The settings as they are kept in the settings file.
+    var kept: [String: Any] {
+        var values: [String: Any] = ["force": force, "hires": hires]
+        if let dpi { values["dpi"] = dpi }
+        return values
+    }
+
+    /// Take settings kept in the settings file, where they make sense for this mouse.
+    func take(_ kept: [String: Any]) {
+        if let value = kept["force"] as? NSNumber {
+            let percent = min(max(value.intValue, 0), 100)
+            force = tunable ? percent : percent != 0 ? 100 : 0
+        }
+        if let value = kept["hires"] as? NSNumber {
+            hires = value.boolValue
+        }
+        if let value = kept["dpi"] as? NSNumber, !dpis.isEmpty {
+            dpi = dpis.min { abs($0 - value.intValue) < abs($1 - value.intValue) }
+        }
+    }
+
+    /// What of the settings found on the mouse differs from those on this object, in
+    /// words: "DPI 1000 (should be 1500)".
+    func differences(from found: (force: Int, hires: Bool, dpi: Int?)) -> [String] {
+        var out: [String] = []
+        func ratchet(_ force: Int) -> String {
+            force == 0 ? "free-spin" : tunable ? "\(force)%" : "ratchet"
+        }
+        if found.force != force {
+            out.append("force \(ratchet(found.force)) (should be \(ratchet(force)))")
+        }
+        if found.hires != hires {
+            out.append("resolution \(found.hires ? "high" : "low") (should be \(hires ? "high" : "low"))")
+        }
+        if let dpi, found.dpi != dpi {
+            out.append("DPI \(found.dpi ?? 0) (should be \(dpi))")
+        }
+        return out
+    }
+
+    /// The mouse has come back from sleep or from being out of reach, and may have
+    /// forgotten its settings: read them, and set right what differs.
+    private func correct() throws {
+        let wrong = differences(from: try state())
+        try configure()
+        print("# \(dev.name) reconnected; "
+              + (wrong.isEmpty ? "its settings were as kept" : "it had \(wrong.joined(separator: ", ")): set right"))
     }
 
     /// Take the wheel over, with the force, resolution and DPI now set on this object.
@@ -181,8 +255,7 @@ final class Wheel {
                       + (ratchet ? "ratchet" : "free-spin"))
                 try configure()
             } else if feature == wirelessIndex {
-                print("mouse reconnected; re-applying wheel configuration")
-                try configure()
+                try correct()
             }
         }
         return nil

@@ -103,7 +103,7 @@ final class ReplayTests: XCTestCase {
         (expected.ratio, expected.smooth, expected.trail, expected.invert) = (1.8, 200, 0, true)
         XCTAssertEqual(Store(path: path).general(), expected)
 
-        // A change is saved, and the old per-mouse settings are dropped from the file.
+        // A change is saved, and the old settings under each mouse's name are dropped.
         var changed = expected
         changed.ratio = 2.25
         changed.onTop = false
@@ -111,5 +111,18 @@ final class ReplayTests: XCTestCase {
         XCTAssertEqual(Store(path: path).general(), changed)
         let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
         XCTAssertNil(saved["mice"])
+
+        // A mouse's settings are kept under its ID, a change at a time.
+        let store = Store(path: path)
+        XCTAssertNil(store.mouse("6E57B4B9"))
+        store.saveMouse("6E57B4B9", name: "MX Master 3S", ["force": 100, "hires": true, "dpi": 1500])
+        store.saveMouse("6E57B4B9", name: "MX Master 3S", ["dpi": 1250])
+        store.save(["ratio": 2.0])  // saving the general settings leaves them be
+        let kept = try XCTUnwrap(Store(path: path).mouse("6E57B4B9"))
+        XCTAssertEqual(kept["dpi"] as? Int, 1250)
+        XCTAssertEqual(kept["force"] as? Int, 100)
+        XCTAssertEqual(kept["hires"] as? Bool, true)
+        XCTAssertEqual(kept["name"] as? String, "MX Master 3S")
+        XCTAssertNil(store.mouse("another"))
     }
 }

@@ -153,12 +153,27 @@ public final class Controller: @unchecked Sendable {
                 return
             }
             let wheel = try Wheel(dev)
+            // A mouse forgets its settings when it sleeps or is switched off. So what
+            // it has now is set right by what is kept for it; a mouse not seen before
+            // has what it has now kept.
+            let had = (force: wheel.force, hires: wheel.hires, dpi: wheel.dpi)
+            let kept = settings.store.mouse(wheel.id)
+            if let kept {
+                wheel.take(kept)
+            }
             mouse = settings.attach(wheel)
             guard let mouse else {
                 retryLater(info.id)  // that mouse is being driven already
                 return
             }
+            if kept == nil {
+                settings.store.saveMouse(wheel.id, name: dev.name, wheel.kept)
+            }
+            let wrong = wheel.differences(from: had)
             try wheel.configure()
+            if !wrong.isEmpty {
+                print("# \(dev.name): it had \(wrong.joined(separator: ", ")): set right")
+            }
             print("# \(dev.name): \(try wheel.describe())"
                   + (wheel.tunable ? "" : "; this mouse's ratchet is only on or off"))
             print("# \(dev.name): \(wheel.multiplier) counts/notch x \(wheel.ratchets) notches = "
