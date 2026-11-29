@@ -106,7 +106,7 @@ final class ReplayTests: XCTestCase {
         // A change is saved, and the old settings under each mouse's name are dropped.
         var changed = expected
         changed.ratio = 2.25
-        changed.onTop = false
+        changed.invert = false
         Store(path: path).save(changed.changes(from: expected))
         XCTAssertEqual(Store(path: path).general(), changed)
         let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])

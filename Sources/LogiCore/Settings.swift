@@ -16,7 +16,6 @@ public struct General: Equatable {
     public var trail = 4.0      // most the page may trail the wheel, in mm; 0 = no limit
     public var floor = 12.0     // the trail limit never cuts the smoothing below this (ms)
     public var invert = false   // scroll opposite to the system's natural-scrolling setting
-    public var onTop = true     // keep the window above others
 
     public init() {}
 
@@ -27,10 +26,10 @@ public struct General: Equatable {
     /// As saved: by the names used in the settings file.
     var saved: [String: Any] {
         ["ratio": ratio, "smooth": smooth, "trail": trail, "floor": floor,
-         "invert": invert, "on_top": onTop]
+         "invert": invert]
     }
 
-    static let keys: Set<String> = ["ratio", "smooth", "trail", "floor", "invert", "on_top"]
+    static let keys: Set<String> = ["ratio", "smooth", "trail", "floor", "invert"]
 
     /// Take saved values, cleaned up: numbers kept within their limits.
     mutating func take(_ saved: [String: Any]) {
@@ -45,7 +44,6 @@ public struct General: Equatable {
         if let v = number("trail", trailRange, zero: true) { trail = v }  // 0 = no limit
         if let v = number("floor", floorRange) { floor = v }
         if let v = saved["invert"] as? NSNumber { invert = v.boolValue }
-        if let v = saved["on_top"] as? NSNumber { onTop = v.boolValue }
     }
 
     /// The saved values that differ from another's.

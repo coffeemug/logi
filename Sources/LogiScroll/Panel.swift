@@ -100,11 +100,9 @@ final class PanelModel: ObservableObject {
     @Published var floor: Double
     @Published var trail: Double  // the slider's last step past the range means no limit
     @Published var invert: Bool
-    @Published var onTop: Bool
     @Published var stats = ""
     @Published var mice: [MousePage] = []  // in name order
     @Published var picked = PanelModel.generalPage
-    weak var window: NSWindow?
     private var last: General  // the values last shown; what differs later gets saved
     private var version = -1   // the list of mice the window shows
     private var timer: Timer?
@@ -117,7 +115,6 @@ final class PanelModel: ObservableObject {
         floor = general.floor
         trail = general.trail != 0 ? general.trail : trailRange.upperBound + 1
         invert = general.invert
-        onTop = general.onTop
         last = general
     }
 
@@ -145,7 +142,6 @@ final class PanelModel: ObservableObject {
         g.trail = trail <= trailRange.upperBound ? trail : 0  // the last step: no limit
         g.floor = floor.rounded()
         g.invert = invert
-        g.onTop = onTop
         return g
     }
 
@@ -159,7 +155,6 @@ final class PanelModel: ObservableObject {
     private func apply() -> General {
         let g = general
         settings.general = g
-        window?.level = g.onTop ? .floating : .normal
         return g
     }
 
@@ -203,7 +198,58 @@ final class PanelModel: ObservableObject {
 
 // ---------------------------------------------------------------- views
 
-/// One row of a page: a name, a slider, and what the slider is at.
+/// The translucent material the system uses for a window's sidebar.
+struct SidebarMaterial: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .sidebar
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+}
+
+/// A group of settings, as System Settings shows them: rows on a rounded, faintly
+/// tinted ground, with a hairline between one row and the next.
+struct Card: View {
+    let rows: [AnyView]
+
+    init<A: View>(_ a: A) { rows = [AnyView(a)] }
+    init<A: View, B: View>(_ a: A, _ b: B) { rows = [AnyView(a), AnyView(b)] }
+    init(rows: [AnyView]) { self.rows = rows }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { at, row in
+                if at > 0 {
+                    Divider().padding(.horizontal, 12)
+                }
+                row.padding(.horizontal, 12)
+                    .frame(minHeight: 38)
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(Color.primary.opacity(0.045)))
+    }
+}
+
+/// A row with a name on the left and a control on the right.
+struct Row<Control: View>: View {
+    let name: String
+    @ViewBuilder let control: () -> Control
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(name)
+            Spacer(minLength: 12)
+            control()
+        }
+    }
+}
+
+/// A row with a slider, and what the slider is at.
 struct SliderRow: View {
     let name: String
     @Binding var value: Double
@@ -212,11 +258,30 @@ struct SliderRow: View {
     let changed: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
-            Text(name).frame(width: 118, alignment: .leading)
+        Row(name: name) {
             Slider(value: Binding(get: { value }, set: { value = $0; changed() }), in: range)
-                .frame(width: 210)
-            Text(text).frame(width: 72, alignment: .leading)
+                .controlSize(.small)
+                .frame(width: 180)
+            Text(text)
+                .monospacedDigit()
+                .foregroundColor(.secondary)
+                .frame(width: 62, alignment: .trailing)
+        }
+    }
+}
+
+/// A row with a switch.
+struct ToggleRow: View {
+    let name: String
+    @Binding var isOn: Bool
+    let changed: () -> Void
+
+    var body: some View {
+        Row(name: name) {
+            Toggle("", isOn: Binding(get: { isOn }, set: { isOn = $0; changed() }))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
         }
     }
 }
@@ -225,57 +290,49 @@ struct GeneralView: View {
     @ObservedObject var model: PanelModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            SliderRow(name: "Ratio", value: $model.ratio, range: ratioRange,
-                      text: model.ratioText, changed: model.changed)
-            SliderRow(name: "Smoothing", value: $model.smooth, range: smoothRange,
-                      text: model.smoothText, changed: model.changed)
-            SliderRow(name: "Smoothing floor", value: $model.floor, range: floorRange,
-                      text: model.floorText, changed: model.changed)
-            SliderRow(name: "Trail", value: $model.trail,
-                      range: trailRange.lowerBound...(trailRange.upperBound + 1),
-                      text: model.trailText, changed: model.changed)
-            Toggle("Invert direction",
-                   isOn: Binding(get: { model.invert }, set: { model.invert = $0; model.changed() }))
-                .padding(.top, 8)
-            Toggle("Keep this window on top",
-                   isOn: Binding(get: { model.onTop }, set: { model.onTop = $0; model.changed() }))
-            Text(model.stats)
+        VStack(alignment: .leading, spacing: 14) {
+            Card(SliderRow(name: "Scrolling speed", value: $model.ratio, range: ratioRange,
+                           text: model.ratioText, changed: model.changed),
+                 ToggleRow(name: "Invert direction", isOn: $model.invert, changed: model.changed))
+            Card(rows: [
+                AnyView(SliderRow(name: "Smoothing", value: $model.smooth, range: smoothRange,
+                                  text: model.smoothText, changed: model.changed)),
+                AnyView(SliderRow(name: "Smoothing floor", value: $model.floor, range: floorRange,
+                                  text: model.floorText, changed: model.changed)),
+                AnyView(SliderRow(name: "Trail", value: $model.trail,
+                                  range: trailRange.lowerBound...(trailRange.upperBound + 1),
+                                  text: model.trailText, changed: model.changed)),
+            ])
+            Card(Text(model.stats)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(.secondary)
-                .padding(.top, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 10))
         }
     }
 }
 
-/// A mouse's page, with what that mouse has: the force, the wheel's resolution, the
-/// pointer's DPI.
+/// A mouse's page, with what that mouse has: the force and the wheel's resolution,
+/// what its side wheel does, and the pointer's DPI.
 struct MouseView: View {
     @ObservedObject var page: MousePage
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            SliderRow(name: "Force", value: $page.force, range: 0...100,
-                      text: page.forceText, changed: page.forceChanged)
-            HStack(spacing: 10) {
-                Text("Scroll resolution").frame(width: 118, alignment: .leading)
-                Picker("", selection: Binding(get: { page.hires },
-                                              set: { page.hires = $0; page.hiresChanged() })) {
-                    Text("Low").tag(false)
-                    Text("High").tag(true)
-                }
-                .pickerStyle(.radioGroup)
-                .horizontalRadioGroupLayout()
-                .labelsHidden()
-            }
-            if !page.mouse.dpis.isEmpty {
-                SliderRow(name: "DPI", value: $page.dpiAt,
-                          range: 0...Double(max(page.mouse.dpis.count - 1, 1)),
-                          text: String(page.dpiValue), changed: page.dpiChanged)
-            }
+        VStack(alignment: .leading, spacing: 14) {
+            Card(SliderRow(name: "Force", value: $page.force, range: 0...100,
+                           text: page.forceText, changed: page.forceChanged),
+                 Row(name: "Scroll resolution") {
+                     Picker("", selection: Binding(get: { page.hires },
+                                                   set: { page.hires = $0; page.hiresChanged() })) {
+                         Text("Low").tag(false)
+                         Text("High").tag(true)
+                     }
+                     .pickerStyle(.segmented)
+                     .labelsHidden()
+                     .fixedSize()
+                 })
             if page.mouse.hasSideWheel {
-                HStack(spacing: 10) {
-                    Text("Side wheel").frame(width: 118, alignment: .leading)
+                Card(Row(name: "Side wheel") {
                     Picker("", selection: Binding(get: { page.side },
                                                   set: { page.side = $0; page.sideChanged() })) {
                         ForEach(SideMode.allCases) { mode in
@@ -283,11 +340,19 @@ struct MouseView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 140, alignment: .leading)
-                }
+                    .fixedSize()
+                })
             }
-            Spacer(minLength: 12)
-            Text(page.note).foregroundColor(.secondary)  // sits at the bottom of the page
+            if !page.mouse.dpis.isEmpty {
+                Card(SliderRow(name: "DPI", value: $page.dpiAt,
+                               range: 0...Double(max(page.mouse.dpis.count - 1, 1)),
+                               text: String(page.dpiValue), changed: page.dpiChanged))
+            }
+            Spacer(minLength: 0)
+            Text(page.note)  // sits at the bottom of the page
+                .font(.callout)
+                .foregroundColor(.secondary)
+                .padding(.leading, 12)
         }
     }
 }
@@ -299,17 +364,16 @@ struct PageItem: View {
     let pick: () -> Void
 
     var body: some View {
-        HStack(spacing: 9) {
+        HStack(spacing: 8) {
             PageIcon(page: name)
-                .frame(width: 22, height: 22)
             Text(name)
+                .lineLimit(1)
             Spacer(minLength: 0)
         }
         .foregroundColor(picked ? .white : .primary)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .frame(minWidth: 170, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 6)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
             .fill(picked ? Color(nsColor: .selectedContentBackgroundColor) : .clear))
         .contentShape(Rectangle())
         .onTapGesture(perform: pick)
@@ -333,24 +397,39 @@ struct PanelView: View {
                     }
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 12)
-            .fixedSize()
+            .padding(10)
+            .padding(.top, 34)  // below the window's close and minimise buttons
+            .frame(width: 210)
             .frame(maxHeight: .infinity, alignment: .top)
+            .background(SidebarMaterial())
             Divider()
+            // The page: its name, then its settings, on a lighter ground than the list.
             // Every page is as big as the General one, so the window keeps its size.
-            ZStack(alignment: .topLeading) {
-                GeneralView(model: model)
-                    .opacity(model.picked == PanelModel.generalPage ? 1 : 0)
-                    .allowsHitTesting(model.picked == PanelModel.generalPage)
-                if let page = model.mice.first(where: { $0.id == model.picked }) {
-                    MouseView(page: page)
+            VStack(alignment: .leading, spacing: 12) {
+                Text(model.picked)  // level with the window's buttons
+                    .font(.system(size: 15, weight: .semibold))
+                    .padding(.leading, 4)
+                    .padding(.bottom, 4)
+                ZStack(alignment: .topLeading) {
+                    GeneralView(model: model)
+                        .opacity(model.picked == PanelModel.generalPage ? 1 : 0)
+                        .allowsHitTesting(model.picked == PanelModel.generalPage)
+                    if let page = model.mice.first(where: { $0.id == model.picked }) {
+                        MouseView(page: page)
+                    }
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
-            .fixedSize()
+            .padding(.horizontal, 20)
+            .padding(.top, 13)
+            .padding(.bottom, 18)
+            .frame(width: 460)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxHeight: .infinity, alignment: .top)
+            .background(Color(nsColor: .controlBackgroundColor))
         }
-        .fixedSize()
+        // As wide as its contents, and as tall as the window: both grounds reach the
+        // window's top edge, under where its title bar would be, and its bottom.
+        .fixedSize(horizontal: true, vertical: false)
+        .ignoresSafeArea()
     }
 }

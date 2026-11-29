@@ -122,12 +122,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             host.sizingOptions = .preferredContentSize  // the window is as big as its contents
             let window = NSWindow(contentViewController: host)
             window.title = "logi scroll"
-            window.styleMask = [.titled, .closable, .miniaturizable]
+            // As System Settings has it: no bar of its own across the top. The list
+            // and the page run to the top edge, with the close and minimise buttons
+            // over the list.
+            window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.isMovableByWindowBackground = true
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.center()
             self.window = window
-            model.window = window
         }
         model.start()
         if let window { show(window) }

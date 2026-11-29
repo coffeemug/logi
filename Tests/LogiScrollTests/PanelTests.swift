@@ -70,6 +70,30 @@ final class PanelTests: XCTestCase {
         XCTAssertEqual(model.trailText, "2.5 mm")
     }
 
+    /// Photographs the settings window as the app shows it, title bar and all, into
+    /// LOGI_SHOTS, if that is set. It is put on the screen for a moment to do it.
+    func testTheWindowAsShown() throws {
+        guard let folder = ProcessInfo.processInfo.environment["LOGI_SHOTS"] else {
+            throw XCTSkip("set LOGI_SHOTS to a folder to photograph the window into")
+        }
+        _ = NSApplication.shared
+        let host = NSHostingController(rootView: PanelView(model: model()))
+        host.sizingOptions = .preferredContentSize
+        let window = NSWindow(contentViewController: host)
+        window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.setFrameOrigin(NSPoint(x: 60, y: 200))
+        window.orderFrontRegardless()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.6))
+        let shot = Process()
+        shot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        shot.arguments = ["-x", "-o", "-l", String(window.windowNumber), folder + "/window.png"]
+        try shot.run()
+        shot.waitUntilExit()
+        window.close()
+    }
+
     /// Draws each page into LOGI_SHOTS, if that is set, to be looked at; and the menu's
     /// first row.
     func testPagesDraw() throws {
