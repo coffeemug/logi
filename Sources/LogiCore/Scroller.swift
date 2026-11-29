@@ -84,6 +84,8 @@ public final class Scroller {
     private let sign: Double
     private var pending = 0.0     // pixels accepted but not yet emitted
     public var speed = 0.0        // the wheel's speed now, in counts per second; set by the caller
+    public var turning = 0.0      // the same in rotations per second, which the acceleration goes by
+    private var away = false      // the wheel last turned away from the hand
     private var smooth = 0.0      // the smoothing in effect now (seconds); 0 = not yet worked out
     private var against = 0       // wheel counts now running against what is pending
     private var turned = 0.0      // and the pixels they came to
@@ -111,7 +113,12 @@ public final class Scroller {
         }
         let general = settings.general
         let sign = general.invert ? -self.sign : self.sign
-        var pixels = sign * Double(counts) * mmPerCount * general.ratio * pointsPerMM
+        // The acceleration gears the wheel up by its speed as these counts arrive. It
+        // comes before the smoothing, which then sees only a wheel turning faster.
+        // A wheel pushed away from the hand counts up.
+        away = counts > 0
+        var pixels = sign * Double(counts) * mmPerCount * general.ratio
+            * general.gain(at: turning, away: away) * pointsPerMM
         // The wheel has turned round when it has gone a few counts against what the
         // smoothing still owes the page. What is owed is then dropped, so the page turns
         // at once and doesn't first run on the old way. A count or two the wrong way
@@ -164,7 +171,8 @@ public final class Scroller {
             self.smooth = 0.0
         }
         settings.setLive(smoothNow: self.smooth != 0 ? self.smooth : general.smoothSeconds,
-                         trailing: abs(pending) / pointsPerMM)
+                         trailing: abs(pending) / pointsPerMM,
+                         gain: idle ? 1 : general.gain(at: turning, away: away))
     }
 
     /// The smoothing to use now (seconds), which is shorter the faster the wheel.
@@ -186,7 +194,7 @@ public final class Scroller {
             return 0.0
         }
         var target = s.smoothSeconds
-        let pageSpeed = speed * mmPerCount * s.ratio  // mm/s
+        let pageSpeed = speed * mmPerCount * s.ratio * s.gain(at: turning, away: away)  // mm/s
         if let trail = s.trailLimit, pageSpeed > 0 {
             target = min(target, max(trail / pageSpeed, min(s.floorSeconds, target)))
         }

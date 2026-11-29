@@ -36,6 +36,7 @@ public final class Pump {
         // steady reading is slow to see).
         let fast = stats.quick > quickMargin * stats.speed ? stats.quick : stats.speed
         scroller.speed = fast * countsPerRotation
+        scroller.turning = fast
         if let counts, counts != 0 {
             if !scroller.busy {
                 scroller.lastTick = now

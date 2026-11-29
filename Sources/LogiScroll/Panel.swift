@@ -102,6 +102,10 @@ final class PanelModel: ObservableObject {
     @Published var floor: Double
     @Published var trail: Double  // the slider's last step past the range means no limit
     @Published var invert: Bool
+    @Published var accel: AccelMode
+    @Published var both: Curve    // the acceleration when it is the same both ways,
+    @Published var away: Curve    // and when it isn't: flicking away from the hand,
+    @Published var toward: Curve  // and towards it
     @Published var stats = ""
     @Published var mice: [MousePage] = []  // in name order
     @Published var picked = PanelModel.generalPage
@@ -117,6 +121,10 @@ final class PanelModel: ObservableObject {
         floor = general.floor
         trail = general.trail != 0 ? general.trail : trailRange.upperBound + 1
         invert = general.invert
+        accel = general.accel
+        both = general.both
+        away = general.away
+        toward = general.toward
         last = general
     }
 
@@ -144,12 +152,30 @@ final class PanelModel: ObservableObject {
         g.trail = trail <= trailRange.upperBound ? trail : 0  // the last step: no limit
         g.floor = floor.rounded()
         g.invert = invert
+        g.accel = accel
+        (g.both, g.away, g.toward) = (rounded(both), rounded(away), rounded(toward))
         return g
     }
 
     var ratioText: String { String(format: "\u{00d7}%.2f", general.ratio) }
     var smoothText: String { general.smooth != 0 ? String(format: "%.0f ms", general.smooth) : "off" }
     var trailText: String { general.trail != 0 ? String(format: "%g mm", general.trail) : "no limit" }
+    /// A curve as the sliders have it, in the steps they go by.
+    private func rounded(_ curve: Curve) -> Curve {
+        var c = curve
+        c.from = (c.from / accelGap).rounded() * accelGap
+        c.to = (c.to / accelGap).rounded() * accelGap
+        c.gain = (c.gain * 10).rounded() / 10
+        return c
+    }
+
+    func speedText(_ curve: Curve) -> String {
+        let c = rounded(curve)
+        return String(format: "%g\u{2013}%g", c.from, c.to)
+    }
+
+    func gainText(_ curve: Curve) -> String { String(format: "\u{00d7}%.1f", rounded(curve).gain) }
+
     var floorText: String { general.floor != 0 ? String(format: "%.0f ms", general.floor) : "none" }
 
     /// Pass what the General page says on to the settings; returns it.
@@ -190,6 +216,7 @@ final class PanelModel: ObservableObject {
         let f = settings.figures
         let text = "\(settings.active ?? "no mouse has scrolled yet")\n"
             + String(format: "wheel speed    %5.1f rot/s\n", f.speed)
+            + String(format: "gain           %5.2f\u{00d7} now\n", settings.gainNow)
             + String(format: "smoothing      %5.0f ms now\n", settings.smoothNow * 1000)
             + String(format: "page trails by %5.1f mm\n", settings.trailing)
             + String(format: "last movement  %5.1f rot/s peak\n", f.peak)
@@ -217,15 +244,19 @@ struct SidebarMaterial: NSViewRepresentable {
 /// tinted ground, with a hairline between one row and the next.
 struct Card: View {
     let rows: [AnyView]
+    var joined: Set<Int> = []  // the rows with no line between them and the row above
 
     init<A: View>(_ a: A) { rows = [AnyView(a)] }
     init<A: View, B: View>(_ a: A, _ b: B) { rows = [AnyView(a), AnyView(b)] }
-    init(rows: [AnyView]) { self.rows = rows }
+    init(rows: [AnyView], joined: Set<Int> = []) {
+        self.rows = rows
+        self.joined = joined
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             ForEach(Array(rows.enumerated()), id: \.offset) { at, row in
-                if at > 0 {
+                if at > 0 && !joined.contains(at) {
                     Divider().padding(.horizontal, 12)
                 }
                 row.padding(.horizontal, 12)
@@ -291,11 +322,64 @@ struct ToggleRow: View {
 struct GeneralView: View {
     @ObservedObject var model: PanelModel
 
+    /// The row that says whether the scrolling accelerates, and whether the same both ways.
+    private var mode: AnyView {
+        AnyView(Row(name: "Scrolling acceleration") {
+            Picker("", selection: Binding(get: { model.accel },
+                                          set: { model.accel = $0; model.changed() })) {
+                ForEach(AccelMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+        })
+    }
+
+    /// The rows that set an acceleration: the wheel speeds it works between, and its gain.
+    private func rows(_ curve: Binding<Curve>) -> [AnyView] {
+        [AnyView(Row(name: "Speed, rot/s") {
+            RangeSlider(low: curve.from, high: curve.to, range: accelRange,
+                        gap: accelGap, changed: model.changed)
+                .frame(width: 180, height: 18)
+            Text(model.speedText(curve.wrappedValue))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundColor(.secondary)
+                .frame(width: 62, alignment: .trailing)
+        }),
+         AnyView(SliderRow(name: "Gain", value: curve.gain, range: gainRange,
+                           text: model.gainText(curve.wrappedValue), changed: model.changed))]
+    }
+
+    /// A row that says what the rows below it are for.
+    private func caption(_ text: String) -> AnyView {
+        AnyView(Text(text)
+            .font(.callout)
+            .foregroundColor(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading))
+    }
+
+    /// The acceleration, all of it: one curve, or one for each way the wheel is flicked.
+    private var acceleration: [AnyView] {
+        switch model.accel {
+        case .off: return [mode]
+        case .same: return [mode] + rows($model.both)
+        case .split:
+            return [mode, caption("Flicking the wheel toward you")] + rows($model.toward)
+                + [caption("Flicking the wheel away from you")] + rows($model.away)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Card(SliderRow(name: "Scrolling speed", value: $model.ratio, range: ratioRange,
                            text: model.ratioText, changed: model.changed),
                  ToggleRow(name: "Invert direction", isOn: $model.invert, changed: model.changed))
+            // A gain goes with the speeds above it, and both with what says which way
+            // they are for: no lines between them.
+            Card(rows: acceleration, joined: model.accel == .same ? [2] : [2, 3, 5, 6])
             Card(rows: [
                 AnyView(SliderRow(name: "Smoothing", value: $model.smooth, range: smoothRange,
                                   text: model.smoothText, changed: model.changed)),

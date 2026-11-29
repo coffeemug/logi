@@ -75,6 +75,63 @@ final class ReplayTests: XCTestCase {
         }
     }
 
+    func testAcceleration() {
+        var general = General()
+        XCTAssertEqual(general.gain(at: 20), 1)  // off
+        general.accel = .same
+        (general.both.from, general.both.to, general.both.gain) = (2, 10, 5)
+        XCTAssertEqual(general.gain(at: 0), 1)
+        XCTAssertEqual(general.gain(at: 2), 1)
+        XCTAssertEqual(general.gain(at: 6), 3, accuracy: 1e-12)   // half way up
+        XCTAssertEqual(general.gain(at: 4), 1 + 4 * 0.15625, accuracy: 1e-12)  // smoothstep(1/4)
+        XCTAssertEqual(general.gain(at: 10), 5)
+        XCTAssertEqual(general.gain(at: 30), 5)
+        XCTAssertEqual(general.gain(at: 30, away: true), 5)  // the same both ways
+
+        // Each direction with its own.
+        general.accel = .split
+        (general.away.from, general.away.to, general.away.gain) = (1, 5, 4)
+        (general.toward.from, general.toward.to, general.toward.gain) = (4, 12, 2)
+        XCTAssertEqual(general.gain(at: 3, away: true), 2.5, accuracy: 1e-12)
+        XCTAssertEqual(general.gain(at: 3), 1)
+        XCTAssertEqual(general.gain(at: 12, away: true), 4)
+        XCTAssertEqual(general.gain(at: 12), 2)
+        general.accel = .same
+
+        // The scroller: a wheel turning at the top speed moves the page that much further.
+        func scrolled(_ accel: AccelMode, _ counts: Int = 100) -> Int {
+            let settings = Settings()
+            var g = general
+            (g.accel, g.smooth) = (accel, 0)
+            settings.general = g
+            let recorder = Recorder()
+            let scroller = Scroller(poster: recorder, screen: Fixed(density: 5), mmPerCount: 0.1,
+                                    settings: settings, sign: 1)
+            scroller.turning = 12
+            scroller.wheel(counts, now: 0)
+            scroller.tick(now: 0.01)
+            return recorder.posts.reduce(0) { $0 + $1.pixels }
+        }
+        XCTAssertEqual(scrolled(.off), 50)
+        XCTAssertEqual(scrolled(.same), 250)
+        XCTAssertEqual(scrolled(.split, -100), -100)  // towards the hand
+        XCTAssertEqual(scrolled(.split, 100), 200)   // away from it
+
+        // Saved speeds out of order are put apart. What was only on or off is the same
+        // both ways; and the directions, not saved yet, start as both were.
+        general = General()
+        general.take(["accel": true, "accelFrom": 30, "accelTo": 3, "gain": 40])
+        XCTAssertEqual(general.accel, .same)
+        XCTAssertEqual(general.both.from, 19.5)
+        XCTAssertEqual(general.both.to, 20)
+        XCTAssertEqual(general.both.gain, 4)
+        XCTAssertEqual(general.away, general.both)
+        general.take(["accel": "split", "awayGain": 2, "awayFrom": 5, "towardFrom": 1])
+        XCTAssertEqual(general.accel, .split)
+        XCTAssertEqual(general.away.gain, 2)
+        XCTAssertEqual(general.toward.from, 1)
+    }
+
     func testDPIList() {
         // The MX Master 3S: 200 to 8000 in steps of 50.
         let list = dpiList([0x00, 0xC8, 0xE0, 0x32, 0x1F, 0x40, 0, 0, 0, 0])

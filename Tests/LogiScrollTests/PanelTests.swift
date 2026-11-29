@@ -68,6 +68,18 @@ final class PanelTests: XCTestCase {
         XCTAssertEqual(model.trailText, "no limit")
         model.trail = 2.4
         XCTAssertEqual(model.trailText, "2.5 mm")
+
+        // The acceleration.
+        model.accel = .split
+        (model.away.from, model.away.to, model.away.gain) = (1.3, 12.6, 3.24)
+        model.changed()
+        XCTAssertEqual(model.settings.general.accel, .split)
+        XCTAssertEqual(model.settings.general.away.from, 1.5)
+        XCTAssertEqual(model.settings.general.away.to, 12.5)
+        XCTAssertEqual(model.settings.general.away.gain, 3.2)
+        XCTAssertEqual(model.settings.general.toward, Curve())
+        XCTAssertEqual(model.speedText(model.away), "1.5\u{2013}12.5")
+        XCTAssertEqual(model.gainText(model.away), "\u{00d7}3.2")
     }
 
     /// Photographs the settings window as the app shows it, title bar and all, into
@@ -124,7 +136,9 @@ final class PanelTests: XCTestCase {
         }
 
         let model = model()
-        for page in [PanelModel.generalPage] + model.mice.map(\.id) {
+        for (page, accel) in [(PanelModel.generalPage, AccelMode.same), (PanelModel.generalPage, .split)]
+            + model.mice.map({ ($0.id, .split) }) {
+            model.accel = accel
             model.picked = page
             let host = NSHostingView(rootView: PanelView(model: model))
             let window = NSWindow(contentRect: CGRect(origin: .zero, size: host.fittingSize),
@@ -137,7 +151,7 @@ final class PanelTests: XCTestCase {
             XCTAssertGreaterThan(image.pixelsWide, 400)
             if let folder = ProcessInfo.processInfo.environment["LOGI_SHOTS"] {
                 try image.representation(using: .png, properties: [:])?
-                    .write(to: URL(fileURLWithPath: folder).appendingPathComponent("\(page).png"))
+                    .write(to: URL(fileURLWithPath: folder).appendingPathComponent("\(page)\(accel == .same ? ", same" : "").png"))
             }
         }
     }

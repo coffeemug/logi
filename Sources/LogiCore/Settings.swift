@@ -7,6 +7,59 @@ public let ratioRange = 0.1...5.0       // the least and most the gear ratio may
 public let smoothRange = 0.0...200.0    // likewise the output smoothing (ms)
 public let trailRange = 1.0...20.0      // and how far the page may trail the wheel (mm)
 public let floorRange = 0.0...30.0      // and the least smoothing the trail limit may cut down to (ms)
+public let accelRange = 0.0...20.0      // and the wheel speeds the acceleration works between (rotations/s)
+public let accelGap = 0.5               // the least there may be between those two speeds
+public let gainRange = 1.0...4.0        // and what the acceleration multiplies the gear ratio by at most
+
+/// Whether the scrolling accelerates, and whether the same both ways.
+public enum AccelMode: String, CaseIterable, Identifiable {
+    case off, same, split
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .off: return "Off"
+        case .same: return "Same both ways"
+        case .split: return "Per direction"
+        }
+    }
+}
+
+/// How the scrolling accelerates: between which speeds of the wheel, and to what.
+public struct Curve: Equatable {
+    public var from = 2.0   // the wheel speed at which the acceleration starts (rotations/s)
+    public var to = 10.0    // and the one at which it is at its most
+    public var gain = 3.0   // what the gear ratio is multiplied by there
+
+    public init() {}
+
+    /// What the gear ratio is multiplied by, for a wheel turning at so many rotations
+    /// a second: 1 up to the starting speed, the gain from the top speed on, and
+    /// between them an S-shaped curve (smoothstep) from one to the other, level at
+    /// both ends.
+    public func gain(at speed: Double) -> Double {
+        let t = to > from ? min(max((speed - from) / (to - from), 0), 1) : speed >= to ? 1 : 0
+        return 1 + (gain - 1) * t * t * (3 - 2 * t)
+    }
+
+    /// As saved, under names that begin or end as given.
+    func saved(_ names: [String]) -> [String: Any] {
+        [names[0]: from, names[1]: to, names[2]: gain]
+    }
+
+    /// Take saved values, kept within their limits, and the two speeds in order and apart.
+    mutating func take(_ saved: [String: Any], _ names: [String]) {
+        func number(_ key: String, _ range: ClosedRange<Double>) -> Double? {
+            (saved[key] as? NSNumber).map { min(max($0.doubleValue, range.lowerBound), range.upperBound) }
+        }
+        if let v = number(names[0], accelRange) { from = v }
+        if let v = number(names[1], accelRange) { to = v }
+        if let v = number(names[2], gainRange) { gain = v }
+        from = min(from, accelRange.upperBound - accelGap)
+        to = max(to, from + accelGap)
+    }
+}
 
 /// The general settings, the same for every mouse, in the units they are saved and
 /// shown in.
@@ -16,8 +69,26 @@ public struct General: Equatable {
     public var trail = 4.0      // most the page may trail the wheel, in mm; 0 = no limit
     public var floor = 12.0     // the trail limit never cuts the smoothing below this (ms)
     public var invert = false   // scroll opposite to the system's natural-scrolling setting
+    public var accel = AccelMode.off  // scrolling acceleration: the faster the wheel, the higher the gear
+    public var both = Curve()   // how, when it is the same both ways
+    public var away = Curve()   // and when it isn't: for a wheel flicked away from the hand,
+    public var toward = Curve() // and for one flicked towards it
 
     public init() {}
+
+    static let bothNames = ["accelFrom", "accelTo", "gain"]
+    static let awayNames = ["awayFrom", "awayTo", "awayGain"]
+    static let towardNames = ["towardFrom", "towardTo", "towardGain"]
+
+    /// What the acceleration multiplies the gear ratio by, for a wheel turning at so
+    /// many rotations a second, away from the hand or towards it.
+    public func gain(at speed: Double, away: Bool = false) -> Double {
+        switch accel {
+        case .off: return 1
+        case .same: return both.gain(at: speed)
+        case .split: return (away ? self.away : toward).gain(at: speed)
+        }
+    }
 
     var smoothSeconds: Double { smooth / 1000 }
     var floorSeconds: Double { floor / 1000 }
@@ -25,10 +96,15 @@ public struct General: Equatable {
 
     /// As saved: by the names used in the settings file.
     var saved: [String: Any] {
-        ["ratio": ratio, "smooth": smooth, "trail": trail, "floor": floor,
-         "invert": invert]
+        var all: [String: Any] = ["ratio": ratio, "smooth": smooth, "trail": trail, "floor": floor,
+                                  "invert": invert, "accel": accel.rawValue]
+        all.merge(both.saved(General.bothNames)) { $1 }
+        all.merge(away.saved(General.awayNames)) { $1 }
+        all.merge(toward.saved(General.towardNames)) { $1 }
+        return all
     }
 
+    // What early versions kept under each mouse.
     static let keys: Set<String> = ["ratio", "smooth", "trail", "floor", "invert"]
 
     /// Take saved values, cleaned up: numbers kept within their limits.
@@ -44,6 +120,17 @@ public struct General: Equatable {
         if let v = number("trail", trailRange, zero: true) { trail = v }  // 0 = no limit
         if let v = number("floor", floorRange) { floor = v }
         if let v = saved["invert"] as? NSNumber { invert = v.boolValue }
+        if let v = saved["accel"] as? String {
+            accel = AccelMode(rawValue: v) ?? .off
+        } else if let v = saved["accel"] as? NSNumber {  // from when it was only on or off
+            accel = v.boolValue ? .same : .off
+        }
+        both.take(saved, General.bothNames)
+        // The first time the directions are told apart, each starts as both were.
+        if saved[General.awayNames[0]] == nil { away = both }
+        if saved[General.towardNames[0]] == nil { toward = both }
+        away.take(saved, General.awayNames)
+        toward.take(saved, General.towardNames)
     }
 
     /// The saved values that differ from another's.
@@ -237,13 +324,13 @@ public final class Settings: @unchecked Sendable {
     private var driven: [String: Mouse] = [:]  // the mice being driven now, by name
     private var changes = 0
     // Written by a mouse's thread for the UI:
-    private var live: (smoothNow: Double, trailing: Double)
+    private var live: (smoothNow: Double, trailing: Double, gain: Double)
     private var shown: (figures: Figures, owner: ObjectIdentifier?, name: String?)
 
     public init(store: Store = Store()) {
         self.store = store
         current = store.general()
-        live = (current.smoothSeconds, 0.0)
+        live = (current.smoothSeconds, 0.0, 1.0)
         shown = (Figures(), nil, nil)
     }
 
@@ -267,8 +354,11 @@ public final class Settings: @unchecked Sendable {
     public var smoothNow: Double { locked { live.smoothNow } }
     public var trailing: Double { locked { live.trailing } }
 
-    func setLive(smoothNow: Double, trailing: Double) {
-        locked { live = (smoothNow, trailing) }
+    /// What the acceleration multiplies the gear ratio by now; 1 when it is off.
+    public var gainNow: Double { locked { live.gain } }
+
+    func setLive(smoothNow: Double, trailing: Double, gain: Double) {
+        locked { live = (smoothNow, trailing, gain) }
     }
 
     /// Figures for the mouse that last scrolled, and its name.
