@@ -28,6 +28,14 @@ final class Wheel {
     private let savedMode: UInt8
     var hires: Bool                 // high-resolution reports (else one count per notch)
     var force: Int                  // ratchet force in percent; 0 = free-spin
+    private(set) var ratchetForce: Int  // the force the ratchet last had, or would have: for switching it on
+    /// Set when the button behind the wheel is pressed: the mouse itself then turns
+    /// the ratchet on (true) or off, and says so. Taken by whoever acts on it.
+    var buttonRatchet: Bool?
+    /// Set when the mouse changed the ratchet at a moment when that couldn't be told
+    /// from the answer to a change made here: the force is to be sent again, to be
+    /// sure the mouse and the app agree.
+    var resend = false
     let dpis: [Int]                 // the DPI values the sensor allows; none = can't be set
     var dpi: Int?
     private let dpiIndex: UInt8?
@@ -84,6 +92,7 @@ final class Wheel {
         // that can't set its force is at 100 when ratcheted.
         let state = try dev.call(smart, smartGet)
         force = state[0] == freeSpin ? 0 : tunable ? (state[2] != 0 ? Int(state[2]) : 100) : 100
+        ratchetForce = tunable && state[2] != 0 ? Int(state[2]) : 100
         // The pointer's DPI: the values the sensor allows (none = can't be set), and
         // the one it is at.
         var dpis: [Int] = []
@@ -238,6 +247,7 @@ final class Wheel {
     /// read() notes the reply.
     func setForce(_ force: Int, now: Double) throws {
         self.force = force
+        if force > 0 { ratchetForce = force }
         forceSent = now
         try send(smartIndex, smartSet, [force != 0 ? ratcheted : freeSpin, smartShiftOff,
                                         tunable ? UInt8(force) : 0], now: now)
@@ -284,11 +294,15 @@ final class Wheel {
                 thumbCounts += Int(Int16(bitPattern: UInt16(r[4]) << 8 | UInt16(r[5])))
                 return nil
             }
-            if feature == hiResIndex && event == 1 && (r[4] & 1 != 0) != ratchet
-                && monotonic() - forceSent > 0.5 {  // not our own change
-                print("wheel mode changed (mode button?); switching back to "
-                      + (ratchet ? "ratchet" : "free-spin"))
-                try configure()
+            if feature == hiResIndex && event == 1 && (r[4] & 1 != 0) != ratchet {
+                // The mouse says its ratchet is not as it was set here. Long enough
+                // after a change made here, that is the button behind the wheel. Sooner,
+                // it may be a late answer to one of a run of changes from here.
+                if monotonic() - forceSent > 0.5 {
+                    buttonRatchet = r[4] & 1 != 0
+                } else {
+                    resend = true
+                }
             } else if feature == wirelessIndex {
                 try correct()
             }

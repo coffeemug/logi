@@ -82,10 +82,12 @@ final class MousePage: ObservableObject, Identifiable {
         }
     }
 
-    /// Show or clear the "Saving..." note.
+    /// Show or clear the "Saving..." note, and keep up with the button behind the
+    /// wheel, which turns the ratchet on and off.
     func poll() {
         let text = mouse.saving || monotonic() < shownUntil ? "Saving\u{2026}" : ""
         if note != text { note = text }
+        if forceValue != mouse.force { force = Double(mouse.force) }
     }
 }
 

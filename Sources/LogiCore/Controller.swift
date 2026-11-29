@@ -214,11 +214,24 @@ public final class Controller: @unchecked Sendable {
                 side.step(wheel.thumbCounts, mode: mouse.side, now: now)
                 wheel.thumbCounts = 0
             }
+            // The button behind the wheel turns the ratchet on and off. The setting
+            // follows, and is kept, as if it had been changed in the window; sending
+            // it to the mouse, below, also puts the force and SmartShift back as they
+            // should be.
+            if let engaged = wheel.buttonRatchet {
+                wheel.buttonRatchet = nil
+                mouse.force = engaged ? wheel.ratchetForce : 0
+                settings.store.saveMouse(mouse.id, name: mouse.name, ["force": mouse.force])
+                print("# \(mouse.name): button pressed, ratchet \(engaged ? "on" : "off")")
+            }
             // The window's controls: pass a new setting on to the mouse, one at a time
             // and not on every pixel of a drag.
             let (force, hires, dpi) = (mouse.force, mouse.hires, mouse.dpi)
             if now - wheel.sent >= forcePause {
-                if force != wheel.force {
+                if wheel.resend && now - wheel.forceSent > 0.5 {
+                    wheel.resend = false
+                    try wheel.setForce(wheel.force, now: now)
+                } else if force != wheel.force {
                     try wheel.setForce(force, now: now)
                 } else if hires != wheel.hires {
                     try wheel.setHiRes(hires, now: now)
