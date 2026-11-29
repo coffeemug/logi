@@ -15,6 +15,9 @@ public final class Pump {
     private let scroller: Scroller
     private let countsPerRotation: Double
 
+    /// True while a scroll is under way.
+    public var busy: Bool { scroller.busy }
+
     public init(scroller: Scroller, countsPerRotation: Int) {
         self.scroller = scroller
         self.countsPerRotation = Double(countsPerRotation)
@@ -77,16 +80,19 @@ public final class Controller: @unchecked Sendable {
     public let settings: Settings
     private let poster: Poster
     private let screen: Density
+    private let sideOutput: SideOutput
     private let stop = StopFlag()
     private let lock = NSLock()
     private var driving: Set<UInt64> = []   // devices with a thread now
     private var retry: [UInt64: Double] = [:]  // by device: not to be tried again before this time
     private let threads = DispatchGroup()
 
-    public init(settings: Settings, poster: Poster, screen: Density = Screen()) {
+    public init(settings: Settings, poster: Poster, screen: Density = Screen(),
+                sideOutput: SideOutput = SystemSideOutput()) {
         self.settings = settings
         self.poster = poster
         self.screen = screen
+        self.sideOutput = sideOutput
     }
 
     public func start() {
@@ -182,7 +188,11 @@ public final class Controller: @unchecked Sendable {
             let scroller = Scroller(poster: poster, screen: screen,
                                     mmPerCount: wheel.circumferenceMM / Double(wheel.countsPerRotation),
                                     settings: settings, sign: sign)
-            try pump(wheel, scroller, mouse)
+            let side = wheel.hasThumbWheel
+                ? SideWheel(output: sideOutput, poster: poster, screen: screen, settings: settings,
+                            sign: sign, perTurn: wheel.thumbPerTurn,
+                            diameterMM: wheel.sideDiameterMM) : nil
+            try pump(wheel, scroller, mouse, side)
             release(wheel)  // stopped: hand the wheel back
         } catch {
             if let mouse {
@@ -193,11 +203,17 @@ public final class Controller: @unchecked Sendable {
 
     /// Read wheel notifications and emit scroll events until stopped or the device
     /// goes away.
-    private func pump(_ wheel: Wheel, _ scroller: Scroller, _ mouse: Mouse) throws {
+    private func pump(_ wheel: Wheel, _ scroller: Scroller, _ mouse: Mouse,
+                      _ side: SideWheel?) throws {
         let pump = Pump(scroller: scroller, countsPerRotation: wheel.countsPerRotation)
         while !stop.isSet {
-            let counts = try wheel.read(timeout: pump.wait)
+            let counts = try wheel.read(timeout: side?.busy == true ? 0.004 : pump.wait)
             let now = monotonic()
+            // The side wheel: turning it does what its mode says.
+            if let side {
+                side.step(wheel.thumbCounts, mode: mouse.side, now: now)
+                wheel.thumbCounts = 0
+            }
             // The window's controls: pass a new setting on to the mouse, one at a time
             // and not on every pixel of a drag.
             let (force, hires, dpi) = (mouse.force, mouse.hires, mouse.dpi)

@@ -14,6 +14,7 @@ let featureSmartShiftEnhanced = 0x2111
 let featureHiResWheel = 0x2121
 let featureWirelessStatus = 0x1D4B
 let featureDPI = 0x2201  // adjustable DPI
+let featureThumbWheel = 0x2150  // the side wheel
 
 // Firmware update features: never called, no override.
 let firmwareUpdateFeatures: Set<Int> = [0x00C0, 0x00C1, 0x00C2, 0x00C3, 0x00D0, 0x00D1]

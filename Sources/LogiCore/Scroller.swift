@@ -15,7 +15,8 @@ public enum Phase: Int {
 
 /// Where scroll events go.
 public protocol Poster {
-    func post(pixels: Int, phase: Phase)
+    /// horizontal: scroll sideways, not up and down.
+    func post(pixels: Int, phase: Phase, horizontal: Bool)
 }
 
 /// Posts trackpad-like scroll events through CoreGraphics.
@@ -32,9 +33,12 @@ public final class ScrollPoster: Poster {
         _ = CGRequestPostEventAccess()
     }
 
-    public func post(pixels: Int, phase: Phase) {
-        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                                  wheel1: Int32(pixels), wheel2: 0, wheel3: 0) else { return }
+    public func post(pixels: Int, phase: Phase, horizontal: Bool) {
+        // The second wheel is the sideways one.
+        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                  wheelCount: horizontal ? 2 : 1,
+                                  wheel1: horizontal ? 0 : Int32(pixels),
+                                  wheel2: horizontal ? Int32(pixels) : 0, wheel3: 0) else { return }
         event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
         event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
         // Carry held modifiers so cmd/ctrl/shift + scroll keep working.
@@ -147,12 +151,12 @@ public final class Scroller {
         let pixels = Int(carry)  // towards zero
         carry -= Double(pixels)
         if pixels != 0 {
-            poster.post(pixels: pixels, phase: active ? .changed : .began)
+            poster.post(pixels: pixels, phase: active ? .changed : .began, horizontal: false)
             active = true
         }
         if idle {
             if active {
-                poster.post(pixels: 0, phase: .ended)
+                poster.post(pixels: 0, phase: .ended, horizontal: false)
             }
             active = false
             pending = 0.0

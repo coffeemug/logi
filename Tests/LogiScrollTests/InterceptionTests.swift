@@ -6,7 +6,7 @@ import XCTest
 /// controller running. Posts no scroll events.
 final class InterceptionTests: XCTestCase {
     final class Silent: Poster {
-        func post(pixels: Int, phase: Phase) {}
+        func post(pixels: Int, phase: Phase, horizontal: Bool) {}
     }
 
     private func wait(_ seconds: Double, until done: () -> Bool) -> Bool {

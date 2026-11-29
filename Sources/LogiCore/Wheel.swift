@@ -31,6 +31,16 @@ final class Wheel {
     let dpis: [Int]                 // the DPI values the sensor allows; none = can't be set
     var dpi: Int?
     private let dpiIndex: UInt8?
+    // The side wheel, on a mouse that has one. It is diverted along with the main
+    // wheel: its turning comes here, and not to the OS (which scrolls sideways by it).
+    private let thumbIndex: UInt8?
+    private var thumbInvert: UInt8 = 0   // the mouse's own setting, kept as it is
+    private(set) var thumbPerTurn = 120  // counts in a full turn, diverted
+    var thumbCounts = 0             // how far it has turned since this was last taken
+    var side = SideMode.scroll      // what turning it does
+    /// Its diameter, which the mouse doesn't say and no specification gives: taken to
+    /// be half the main wheel's.
+    var sideDiameterMM: Double { Double(diameterMM) / 2 }
 
     init(_ dev: Device) throws {
         self.dev = dev
@@ -88,6 +98,15 @@ final class Wheel {
         self.dpis = dpis
         self.dpi = dpi
         dpiIndex = dpis.isEmpty ? nil : try dev.feature(featureDPI)
+        thumbIndex = try dev.feature(featureThumbWheel)
+        if thumbIndex != nil {
+            // fn 0: the native resolution, then the diverted one, 16 bits each.
+            let info = try dev.call(featureThumbWheel, 0)
+            let resolution = Int(info[2]) << 8 | Int(info[3])
+            if resolution > 0 { thumbPerTurn = resolution }
+            // fn 1: the reporting mode (1 = diverted), then whether it is inverted.
+            thumbInvert = try dev.call(featureThumbWheel, 1)[1]
+        }
     }
 
     /// The settings as the mouse has them now.
@@ -104,10 +123,13 @@ final class Wheel {
         return (force, mode & modeHiRes != 0, dpi)
     }
 
+    var hasThumbWheel: Bool { thumbIndex != nil }
+
     /// The settings as they are kept in the settings file.
     var kept: [String: Any] {
         var values: [String: Any] = ["force": force, "hires": hires]
         if let dpi { values["dpi"] = dpi }
+        if hasThumbWheel { values["side"] = side.rawValue }
         return values
     }
 
@@ -122,6 +144,9 @@ final class Wheel {
         }
         if let value = kept["dpi"] as? NSNumber, !dpis.isEmpty {
             dpi = dpis.min { abs($0 - value.intValue) < abs($1 - value.intValue) }
+        }
+        if let value = kept["side"] as? String, let mode = SideMode(rawValue: value) {
+            side = mode
         }
     }
 
@@ -159,6 +184,9 @@ final class Wheel {
         _ = try dev.call(featureHiResWheel, 2, [wheelMode()])
         if !dpis.isEmpty, let dpi, dpi != 0 {
             _ = try dev.call(featureDPI, 3, [0, UInt8(dpi >> 8), UInt8(dpi & 0xFF)])
+        }
+        if hasThumbWheel {
+            _ = try dev.call(featureThumbWheel, 2, [1, thumbInvert])  // diverted
         }
     }
 
@@ -249,6 +277,13 @@ final class Wheel {
                 let counts = Int(Int16(bitPattern: UInt16(r[5]) << 8 | UInt16(r[6])))
                 return hires ? counts : counts * multiplier
             }
+            if feature == thumbIndex && event == 0 && r.count >= 10 {
+                // The side wheel: how far it turned, signed, in the first two bytes.
+                // (It also reports a finger on it, and a tap, in a byte of flags
+                // further on: 2 and 4 while touched, 8 for a tap. Those aren't used.)
+                thumbCounts += Int(Int16(bitPattern: UInt16(r[4]) << 8 | UInt16(r[5])))
+                return nil
+            }
             if feature == hiResIndex && event == 1 && (r[4] & 1 != 0) != ratchet
                 && monotonic() - forceSent > 0.5 {  // not our own change
                 print("wheel mode changed (mode button?); switching back to "
@@ -267,6 +302,9 @@ final class Wheel {
     /// its force, SmartShift, the DPI, and the wheel's resolution.
     func restore() throws {
         _ = try dev.call(featureHiResWheel, 2, [wheelMode() & ~modeDivert])
+        if hasThumbWheel {
+            _ = try dev.call(featureThumbWheel, 2, [0, thumbInvert])
+        }
     }
 }
 

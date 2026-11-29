@@ -161,33 +161,45 @@ public final class Mouse: @unchecked Sendable {
     public let id: String      // what its settings are kept under
     public let tunable: Bool   // the force can be set; else the ratchet is on or off
     public let dpis: [Int]     // the DPI values allowed; none = can't be set
+    public let hasSideWheel: Bool
     private let lock = NSLock()
-    private var values: (force: Int, hires: Bool, dpi: Int?, saving: Bool)
+    private var values: Values
+
+    private struct Values {
+        var force: Int
+        var hires: Bool
+        var dpi: Int?
+        var side: SideMode
+        var saving = false
+    }
 
     init(_ wheel: Wheel) {
         name = wheel.dev.name
         id = wheel.id
         tunable = wheel.tunable
         dpis = wheel.dpis
-        values = (wheel.force, wheel.hires, wheel.dpi, false)
+        hasSideWheel = wheel.hasThumbWheel
+        values = Values(force: wheel.force, hires: wheel.hires, dpi: wheel.dpi, side: wheel.side)
     }
 
     /// For tests and previews: a mouse that isn't there.
-    public init(name: String, tunable: Bool, dpis: [Int], force: Int, hires: Bool, dpi: Int?) {
+    public init(name: String, tunable: Bool, dpis: [Int], force: Int, hires: Bool, dpi: Int?,
+                side: SideMode? = nil) {
         self.name = name
         id = name
         self.tunable = tunable
         self.dpis = dpis
-        values = (force, hires, dpi, false)
+        hasSideWheel = side != nil
+        values = Values(force: force, hires: hires, dpi: dpi, side: side ?? .scroll)
     }
 
-    private func get<T>(_ read: ((force: Int, hires: Bool, dpi: Int?, saving: Bool)) -> T) -> T {
+    private func get<T>(_ read: (Values) -> T) -> T {
         lock.lock()
         defer { lock.unlock() }
         return read(values)
     }
 
-    private func set(_ write: (inout (force: Int, hires: Bool, dpi: Int?, saving: Bool)) -> Void) {
+    private func set(_ write: (inout Values) -> Void) {
         lock.lock()
         defer { lock.unlock() }
         write(&values)
@@ -206,6 +218,11 @@ public final class Mouse: @unchecked Sendable {
     public var dpi: Int? {
         get { get { $0.dpi } }
         set { set { $0.dpi = newValue } }
+    }
+    /// What turning the side wheel does.
+    public var side: SideMode {
+        get { get { $0.side } }
+        set { set { $0.side = newValue } }
     }
     /// A change is on its way to the mouse.
     public var saving: Bool {

@@ -11,7 +11,7 @@ final class PanelTests: XCTestCase {
         // An MX Master 3S: the ratchet is only on or off, and the DPI can be set.
         settings.attach(Mouse(name: "MX Master 3S", tunable: false,
                               dpis: Array(stride(from: 200, through: 8000, by: 50)),
-                              force: 100, hires: false, dpi: 1500))
+                              force: 100, hires: false, dpi: 1500, side: .volume))
         // A mouse whose force can be set, and whose DPI can't.
         settings.attach(Mouse(name: "MX Anywhere 3S", tunable: true, dpis: [],
                               force: 40, hires: true, dpi: nil))
@@ -44,6 +44,14 @@ final class PanelTests: XCTestCase {
         anywhere.hires = false
         anywhere.hiresChanged()
         XCTAssertFalse(anywhere.mouse.hires)
+
+        // The side wheel: only a mouse that has one says what it does; the window sets it.
+        XCTAssertTrue(master.mouse.hasSideWheel)
+        XCTAssertFalse(anywhere.mouse.hasSideWheel)
+        XCTAssertEqual(master.side, .volume)
+        master.side = .brightness
+        master.sideChanged()
+        XCTAssertEqual(master.mouse.side, .brightness)
     }
 
     func testTheGeneralPageSetsTheSettings() {

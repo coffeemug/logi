@@ -13,6 +13,7 @@ final class MousePage: ObservableObject, Identifiable {
     @Published var force: Double
     @Published var hires: Bool
     @Published var dpiAt: Double  // the place of the DPI in the mouse's list of them
+    @Published var side: SideMode  // what the side wheel does
     @Published var note = ""
     private var shownUntil = 0.0
     private let store: Store
@@ -25,6 +26,7 @@ final class MousePage: ObservableObject, Identifiable {
         force = Double(mouse.force)
         hires = mouse.hires
         dpiAt = Double(mouse.dpi.flatMap { mouse.dpis.firstIndex(of: $0) } ?? 0)
+        side = mouse.side
         forceChanged()
     }
 
@@ -68,6 +70,15 @@ final class MousePage: ObservableObject, Identifiable {
         if mouse.dpi != dpiValue {
             mouse.dpi = dpiValue
             saving(["dpi": dpiValue])
+        }
+    }
+
+    /// The side wheel's mode isn't sent to the mouse: the app acts on it. It is kept
+    /// like the mouse's own settings.
+    func sideChanged() {
+        if mouse.side != side {
+            mouse.side = side
+            store.saveMouse(mouse.id, name: mouse.name, ["side": side.rawValue])
         }
     }
 
@@ -261,6 +272,19 @@ struct MouseView: View {
                 SliderRow(name: "DPI", value: $page.dpiAt,
                           range: 0...Double(max(page.mouse.dpis.count - 1, 1)),
                           text: String(page.dpiValue), changed: page.dpiChanged)
+            }
+            if page.mouse.hasSideWheel {
+                HStack(spacing: 10) {
+                    Text("Side wheel").frame(width: 118, alignment: .leading)
+                    Picker("", selection: Binding(get: { page.side },
+                                                  set: { page.side = $0; page.sideChanged() })) {
+                        ForEach(SideMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 140, alignment: .leading)
+                }
             }
             Spacer(minLength: 12)
             Text(page.note).foregroundColor(.secondary)  // sits at the bottom of the page

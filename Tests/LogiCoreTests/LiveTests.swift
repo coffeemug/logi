@@ -6,7 +6,7 @@ import XCTest
 /// resolution and DPI and puts them back. Posts no scroll events.
 final class LiveTests: XCTestCase {
     final class Silent: Poster {
-        func post(pixels: Int, phase: Phase) {}
+        func post(pixels: Int, phase: Phase, horizontal: Bool) {}
     }
 
     /// A mouse whose DPI isn't what is kept for it has it set right on connecting.

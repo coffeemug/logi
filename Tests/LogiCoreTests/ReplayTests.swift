@@ -9,7 +9,7 @@ final class ReplayTests: XCTestCase {
         var now = 0.0
         var posts: [(time: Double, pixels: Int, phase: Int)] = []
 
-        func post(pixels: Int, phase: Phase) {
+        func post(pixels: Int, phase: Phase, horizontal: Bool) {
             posts.append((now, pixels, phase.rawValue))
         }
     }
