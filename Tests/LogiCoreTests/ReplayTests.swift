@@ -75,6 +75,128 @@ final class ReplayTests: XCTestCase {
         }
     }
 
+    /// A page found at the end the wheel is turning it towards: the wheel counts for
+    /// less and less, halving with each half-life, and then for nothing, until it is
+    /// turned back, or stops, or the page is no longer at that end.
+    func testSlowingAtTheEndOfAPage() {
+        let settings = Settings()
+        var general = General()
+        (general.smooth, general.slowAtEnd, general.endFade) = (0, true, 100)
+        settings.general = general
+        let recorder = Recorder()
+        // 1 count = 1 pixel, and a wheel counting up moves the page up.
+        let scroller = Scroller(poster: recorder, screen: Fixed(density: 5), mmPerCount: 0.2,
+                                settings: settings, sign: 1)
+        var now = 0.0
+        /// The wheel turns so many counts every 10 ms, so many times.
+        func turn(_ counts: Int, times: Int) {
+            for _ in 0..<times {
+                now += 0.01
+                recorder.now = now
+                if counts != 0 { scroller.wheel(counts, now: now) }
+                if scroller.busy { scroller.tick(now: now) }
+            }
+        }
+        func total() -> Int { recorder.posts.reduce(0) { $0 + $1.pixels } }
+        func phases() -> [Int] { recorder.posts.map(\.phase).filter { $0 != 2 } }
+
+        // Mid-page: everything is passed on.
+        scroller.look = .at([])
+        turn(10, times: 50)
+        turn(0, times: 30)
+        XCTAssertEqual(total(), 500)
+        XCTAssertNil(scroller.slowedAt)
+        XCTAssertEqual(scroller.share(now: now), 1)
+        XCTAssertEqual(phases(), [1, 4])
+
+        // At the top, turning up at 1000 pixels a second: it halves every 100 ms,
+        // which comes to 1000 x 0.1 / ln 2 = 144 pixels in all. Then the scroll
+        // ends, with the wheel still turning.
+        recorder.posts = []
+        scroller.look = .at([.top])
+        turn(10, times: 10)
+        XCTAssertEqual(scroller.slowedAt, .top)
+        XCTAssertEqual(scroller.share(now: now + 0.01), 0.5, accuracy: 1e-9)
+        turn(10, times: 190)
+        XCTAssertTrue((140...150).contains(total()), "\(total())")
+        XCTAssertEqual(phases(), [1, 4])
+        XCTAssertLessThan(recorder.posts.last!.time, now - 1)
+        // Going down: each 100 ms brings about half of what the one before did.
+        func within(_ from: Double, _ to: Double) -> Int {
+            let start = now - 2
+            return recorder.posts.filter { $0.time > start + from && $0.time <= start + to + 1e-9 }
+                .reduce(0) { $0 + $1.pixels }
+        }
+        XCTAssertGreaterThan(within(0, 0.1), within(0.1, 0.2))
+        XCTAssertEqual(Double(within(0.1, 0.2)), Double(within(0, 0.1)) / 2, accuracy: 6)
+        XCTAssertEqual(Double(within(0.2, 0.3)), Double(within(0.1, 0.2)) / 2, accuracy: 4)
+
+        // Turned back: a wobble does nothing; three counts do, and aren't lost.
+        recorder.posts = []
+        turn(-1, times: 2)
+        turn(10, times: 5)
+        turn(-1, times: 2)
+        XCTAssertEqual(recorder.posts.count, 0)
+        XCTAssertEqual(scroller.slowedAt, .top)
+        turn(-1, times: 1)
+        XCTAssertNil(scroller.slowedAt)
+        turn(-10, times: 20)
+        turn(0, times: 30)
+        XCTAssertEqual(total(), -203)
+        XCTAssertNil(scroller.slowedAt)  // going down from the top: nothing to slow
+
+        // Turned back while it is still slowing: at once the wheel as it is.
+        recorder.posts = []
+        turn(10, times: 10)
+        XCTAssertEqual(scroller.slowedAt, .top)
+        let pushed = total()
+        turn(-10, times: 10)
+        XCTAssertNil(scroller.slowedAt)
+        XCTAssertEqual(total(), pushed - 100)
+        turn(0, times: 30)
+
+        // The wheel stopping lets the next push start whole again.
+        recorder.posts = []
+        turn(10, times: 200)
+        let first = total()
+        turn(0, times: 20)
+        turn(10, times: 200)
+        XCTAssertEqual(total(), first * 2)
+        XCTAssertEqual(phases(), [1, 4, 1, 4])
+
+        // The page no longer at that end, or no longer saying: the wheel as it is.
+        for look in [Look.at([]), .at([.bottom]), .cantTell] {
+            scroller.look = .at([.top])
+            turn(0, times: 20)
+            turn(10, times: 30)
+            XCTAssertEqual(scroller.slowedAt, .top)
+            recorder.posts = []
+            scroller.look = look
+            turn(10, times: 30)
+            XCTAssertNil(scroller.slowedAt)
+            XCTAssertEqual(total(), 300)
+            turn(0, times: 20)
+        }
+
+        // No half-life: cut off at once, after the counts that found the page there.
+        general.endFade = 0
+        settings.general = general
+        scroller.look = .at([.top])
+        recorder.posts = []
+        turn(10, times: 100)
+        XCTAssertEqual(total(), 10)
+        XCTAssertEqual(phases(), [1, 4])
+        turn(0, times: 20)
+
+        // With the setting off, nothing is slowed.
+        general.slowAtEnd = false
+        settings.general = general
+        recorder.posts = []
+        turn(10, times: 50)
+        XCTAssertNil(scroller.slowedAt)
+        XCTAssertEqual(total(), 500)
+    }
+
     func testAcceleration() {
         var general = General()
         XCTAssertEqual(general.gain(at: 20), 1)  // off

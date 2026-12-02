@@ -18,6 +18,12 @@ public final class Pump {
     /// True while a scroll is under way.
     public var busy: Bool { scroller.busy }
 
+    /// What is known of where the page is: the scroller goes by it.
+    public var look: Look {
+        get { scroller.look }
+        set { scroller.look = newValue }
+    }
+
     public init(scroller: Scroller, countsPerRotation: Int) {
         self.scroller = scroller
         self.countsPerRotation = Double(countsPerRotation)
@@ -82,6 +88,7 @@ public final class Controller: @unchecked Sendable {
     private let poster: Poster
     private let screen: Density
     private let sideOutput: SideOutput
+    private let edges: EdgeWatcher
     private let stop = StopFlag()
     private let lock = NSLock()
     private var driving: Set<UInt64> = []   // devices with a thread now
@@ -89,14 +96,16 @@ public final class Controller: @unchecked Sendable {
     private let threads = DispatchGroup()
 
     public init(settings: Settings, poster: Poster, screen: Density = Screen(),
-                sideOutput: SideOutput = SystemSideOutput()) {
+                sideOutput: SideOutput = SystemSideOutput(), probe: PageProbe = AXPageProbe()) {
         self.settings = settings
         self.poster = poster
         self.screen = screen
         self.sideOutput = sideOutput
+        edges = EdgeWatcher(probe: probe)
     }
 
     public func start() {
+        edges.start()
         threads.enter()
         Thread { [self] in
             control()
@@ -107,6 +116,7 @@ public final class Controller: @unchecked Sendable {
     /// Stop, and wait a while for the wheels to be handed back.
     public func shutdown() {
         stop.set()
+        edges.stop()
         _ = threads.wait(timeout: .now() + 5)
     }
 
@@ -242,6 +252,16 @@ public final class Controller: @unchecked Sendable {
             }
             mouse.saving = wheel.saving(now: now)
                 || (mouse.force, mouse.hires, mouse.dpi) != (wheel.force, wheel.hires, wheel.dpi)
+            // Where the page is, for slowing the wheel at its ends: asked for while
+            // the wheel turns.
+            if settings.general.slowAtEnd {
+                if (counts ?? 0) != 0 {
+                    edges.touch(now: now)
+                }
+                pump.look = edges.look(now: now)
+            } else {
+                pump.look = .notAsked
+            }
             pump.step(counts, now: now)
             // The window shows the mouse that last scrolled.
             settings.report(pump.stats, mouse: mouse, scrolled: (counts ?? 0) != 0)

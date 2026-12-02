@@ -7,6 +7,7 @@ public let ratioRange = 0.1...5.0       // the least and most the gear ratio may
 public let smoothRange = 0.0...200.0    // likewise the output smoothing (ms)
 public let trailRange = 1.0...20.0      // and how far the page may trail the wheel (mm)
 public let floorRange = 0.0...30.0      // and the least smoothing the trail limit may cut down to (ms)
+public let endFadeRange = 0.0...500.0   // and the half-life of a wheel slowed at a page's end (ms)
 public let accelRange = 0.0...20.0      // and the wheel speeds the acceleration works between (rotations/s)
 public let accelGap = 0.5               // the least there may be between those two speeds
 public let gainRange = 1.0...4.0        // and what the acceleration multiplies the gear ratio by at most
@@ -69,6 +70,8 @@ public struct General: Equatable {
     public var trail = 4.0      // most the page may trail the wheel, in mm; 0 = no limit
     public var floor = 12.0     // the trail limit never cuts the smoothing below this (ms)
     public var invert = false   // scroll opposite to the system's natural-scrolling setting
+    public var slowAtEnd = false  // a wheel pushing a page into its end is slowed, as if by itself, to a stop
+    public var endFade = 100.0    // halving in this long, in ms; 0 = stopped at once
     public var accel = AccelMode.off  // scrolling acceleration: the faster the wheel, the higher the gear
     public var both = Curve()   // how, when it is the same both ways
     public var away = Curve()   // and when it isn't: for a wheel flicked away from the hand,
@@ -92,12 +95,14 @@ public struct General: Equatable {
 
     var smoothSeconds: Double { smooth / 1000 }
     var floorSeconds: Double { floor / 1000 }
+    var endFadeSeconds: Double { endFade / 1000 }
     var trailLimit: Double? { trail != 0 ? trail : nil }
 
     /// As saved: by the names used in the settings file.
     var saved: [String: Any] {
         var all: [String: Any] = ["ratio": ratio, "smooth": smooth, "trail": trail, "floor": floor,
-                                  "invert": invert, "accel": accel.rawValue]
+                                  "invert": invert, "slow_at_end": slowAtEnd, "end_fade": endFade,
+                                  "accel": accel.rawValue]
         all.merge(both.saved(General.bothNames)) { $1 }
         all.merge(away.saved(General.awayNames)) { $1 }
         all.merge(toward.saved(General.towardNames)) { $1 }
@@ -120,6 +125,8 @@ public struct General: Equatable {
         if let v = number("trail", trailRange, zero: true) { trail = v }  // 0 = no limit
         if let v = number("floor", floorRange) { floor = v }
         if let v = saved["invert"] as? NSNumber { invert = v.boolValue }
+        if let v = saved["slow_at_end"] as? NSNumber { slowAtEnd = v.boolValue }
+        if let v = number("end_fade", endFadeRange) { endFade = v }
         if let v = saved["accel"] as? String {
             accel = AccelMode(rawValue: v) ?? .off
         } else if let v = saved["accel"] as? NSNumber {  // from when it was only on or off

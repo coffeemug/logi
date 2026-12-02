@@ -68,6 +68,17 @@ final class PanelTests: XCTestCase {
         XCTAssertEqual(model.trailText, "no limit")
         model.trail = 2.4
         XCTAssertEqual(model.trailText, "2.5 mm")
+        XCTAssertFalse(model.settings.general.slowAtEnd)
+        model.slowAtEnd = true
+        model.changed()
+        XCTAssertTrue(model.settings.general.slowAtEnd)
+        XCTAssertEqual(model.settings.general.endFade, 100)
+        model.endFade = 204
+        model.changed()
+        XCTAssertEqual(model.settings.general.endFade, 200)
+        model.endFade = 100
+        model.slowAtEnd = false
+        model.changed()
 
         // The acceleration.
         model.accel = .split

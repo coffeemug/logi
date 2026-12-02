@@ -8,6 +8,7 @@ let tick = 1.0 / 120        // emit cadence while scrolling (seconds)
 let endTimeout = 0.10       // no wheel input for this long -> gesture ended
 let smoothRise = 0.15       // how gradually the smoothing lengthens again as the wheel slows (seconds)
 let reversal = 3            // wheel counts the other way that make a change of direction
+let faded = 0.01            // a wheel slowed at a page's end to this much of itself has stopped
 
 public enum Phase: Int {
     case began = 1, changed = 2, ended = 4
@@ -86,6 +87,14 @@ public final class Scroller {
     public var speed = 0.0        // the wheel's speed now, in counts per second; set by the caller
     public var turning = 0.0      // the same in rotations per second, which the acceleration goes by
     private var away = false      // the wheel last turned away from the hand
+    public var look = Look.notAsked  // what is known of where the page is; set by the caller
+    /// The end of the page that the wheel is pushing it into, and since when: from
+    /// then the wheel counts for less and less. See wheel().
+    private var slowed: (end: PageEnd, since: Double)?
+    private var back = 0          // wheel counts since, running back from that end
+    private var backed = 0.0      // and the pixels they came to
+    private var lastWheel = 0.0   // when the wheel last turned, passed on or not
+    private var heading: PageEnd? // the end the wheel is turning the page towards; nil = it isn't turning
     private var smooth = 0.0      // the smoothing in effect now (seconds); 0 = not yet worked out
     private var against = 0       // wheel counts now running against what is pending
     private var turned = 0.0      // and the pixels they came to
@@ -105,8 +114,19 @@ public final class Scroller {
 
     public var busy: Bool { active || pending != 0.0 }
 
+    /// The end of the page the wheel is being slowed at, if it is.
+    public var slowedAt: PageEnd? { slowed?.end }
+
+    /// How much of the wheel's turning is passed on now: all of it (1), but for a
+    /// wheel pushing a page into its end, which halves with every half-life (the
+    /// setting) since the page was found there.
+    public func share(now: Double) -> Double {
+        guard let slowed else { return 1 }
+        let halfLife = settings.general.endFadeSeconds
+        return halfLife > 0 ? pow(0.5, max(now - slowed.since, 0) / halfLife) : 0
+    }
+
     public func wheel(_ counts: Int, now: Double) {
-        lastInput = now
         if !busy {
             // New gesture: the pointer may have moved to a display of another density.
             pointsPerMM = screen.pointsPerMM()
@@ -119,6 +139,46 @@ public final class Scroller {
         away = counts > 0
         var pixels = sign * Double(counts) * mmPerCount * general.ratio
             * general.gain(at: turning, away: away) * pointsPerMM
+        // A page that is at its end has nowhere to go, and a wheel still spinning that
+        // way only holds it pushed past the end for as long as it spins. So from when
+        // the page is found at the end the wheel is turning it towards, the wheel is
+        // made to count for less and less, as if it were slowing down by itself, and
+        // then for nothing: the scroll ends, and the page settles. That lasts until
+        // the wheel has been turned back by more than a wobble, or has stopped, or
+        // the page is no longer at that end (or no longer says).
+        let quiet = now - lastWheel > endTimeout
+        lastWheel = now
+        let towards: PageEnd = pixels > 0 ? .top : .bottom  // up is positive
+        if let end = slowed?.end {
+            var free = quiet || !general.slowAtEnd
+            switch look {
+            case .cantTell: free = true
+            case .at(let ends): free = free || !ends.contains(end)
+            case .notAsked: break
+            }
+            let share = share(now: now)
+            if !free && towards != end {
+                back += abs(counts)
+                backed += pixels
+                if back >= reversal {
+                    // Turned back: those counts are passed on whole, and what was
+                    // still owed the old way is dropped.
+                    (free, pixels) = (true, backed)
+                    (pending, carry) = (0.0, 0.0)
+                } else {
+                    pixels = 0.0  // held until it is known to be more than a wobble
+                }
+            } else if !free {
+                (back, backed) = (0, 0.0)
+                pixels *= share
+            }
+            if free {
+                (slowed, back, backed) = (nil, 0, 0.0)
+            } else if share < faded {
+                return  // as good as stopped: with nothing coming, the scroll ends
+            }
+        }
+        lastInput = now
         // The wheel has turned round when it has gone a few counts against what the
         // smoothing still owes the page. What is owed is then dropped, so the page turns
         // at once and doesn't first run on the old way. A count or two the wrong way
@@ -134,6 +194,17 @@ public final class Scroller {
             (against, turned) = (0, 0.0)
         }
         pending += pixels
+        heading = towards
+        noteEnd(general, now: now)
+    }
+
+    /// Note that the page is at the end the wheel is turning it towards: the wheel
+    /// is slowed from now.
+    private func noteEnd(_ general: General, now: Double) {
+        if slowed == nil, general.slowAtEnd, let heading, case .at(let ends) = look,
+           ends.contains(heading) {
+            (slowed, back, backed) = ((heading, now), 0, 0.0)
+        }
     }
 
     public func tick(now: Double) {
@@ -142,6 +213,8 @@ public final class Scroller {
         let general = settings.general
         let idle = now - lastInput > endTimeout
         let smooth = adapt(dt, general)
+        // The answer about where the page is comes a moment after the wheel's counts.
+        noteEnd(general, now: now)
         let out: Double
         if smooth <= 0 {
             out = pending
@@ -168,6 +241,7 @@ public final class Scroller {
             active = false
             pending = 0.0
             carry = 0.0
+            heading = nil
             self.smooth = 0.0
         }
         settings.setLive(smoothNow: self.smooth != 0 ? self.smooth : general.smoothSeconds,
