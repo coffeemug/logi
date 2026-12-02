@@ -103,8 +103,8 @@ final class PanelModel: ObservableObject {
     @Published var trail: Double  // the slider's last step past the range means no limit
     @Published var invert: Bool
     @Published var slowAtEnd: Bool
-    @Published var endFade: Double
-    @Published var endPush: Double
+    @Published var endStretch: Double
+    @Published var endSpeed: Double  // in cm/s; the slider's last step past the range means no limit
     @Published var accel: AccelMode
     @Published var both: Curve    // the acceleration when it is the same both ways,
     @Published var away: Curve    // and when it isn't: flicking away from the hand,
@@ -125,8 +125,8 @@ final class PanelModel: ObservableObject {
         trail = general.trail != 0 ? general.trail : trailRange.upperBound + 1
         invert = general.invert
         slowAtEnd = general.slowAtEnd
-        endFade = general.endFade
-        endPush = general.endPush
+        endStretch = general.endStretch
+        endSpeed = (general.endSpeed >= 0 ? general.endSpeed : endSpeedRange.upperBound + 50) / 10
         accel = general.accel
         both = general.both
         away = general.away
@@ -159,8 +159,9 @@ final class PanelModel: ObservableObject {
         g.floor = floor.rounded()
         g.invert = invert
         g.slowAtEnd = slowAtEnd
-        g.endFade = (endFade / 10).rounded() * 10
-        g.endPush = (endPush / 5).rounded() * 5
+        g.endStretch = (endStretch / 10).rounded() * 10
+        let endSpeed = (self.endSpeed / 5).rounded() * 50  // steps of 5 cm/s, kept in mm/s
+        g.endSpeed = endSpeed <= endSpeedRange.upperBound ? endSpeed : -1  // the last step: no limit
         g.accel = accel
         (g.both, g.away, g.toward) = (rounded(both), rounded(away), rounded(toward))
         return g
@@ -226,6 +227,7 @@ final class PanelModel: ObservableObject {
         let text = "\(settings.active ?? "no mouse has scrolled yet")\n"
             + String(format: "wheel speed    %5.1f rot/s\n", f.speed)
             + String(format: "gain           %5.2f\u{00d7} now\n", settings.gainNow)
+            + String(format: "page speed     %5.0f cm/s\n", settings.pageSpeedNow / 10)
             + String(format: "smoothing      %5.0f ms now\n", settings.smoothNow * 1000)
             + String(format: "page trails by %5.1f mm\n", settings.trailing)
             + String(format: "last movement  %5.1f rot/s peak\n", f.peak)
@@ -386,17 +388,19 @@ struct GeneralView: View {
             Card(SliderRow(name: "Scrolling speed", value: $model.ratio, range: ratioRange,
                            text: model.ratioText, changed: model.changed),
                  ToggleRow(name: "Invert direction", isOn: $model.invert, changed: model.changed))
-            // Slowing the wheel at a page's ends. The half-life and the limit go with
-            // the switch above them: no lines between them.
+            // The ends of a page, as a rubber band. How far it stretches, and how fast
+            // at most, go with the switch above them: no lines between them.
             Card(rows: [
-                AnyView(ToggleRow(name: "Slow the wheel at the ends of a page", isOn: $model.slowAtEnd,
+                AnyView(ToggleRow(name: "Page edge bounce", isOn: $model.slowAtEnd,
                                   changed: model.changed)),
             ] + (model.slowAtEnd ? [
-                AnyView(SliderRow(name: "Halving speed", value: $model.endFade, range: endFadeRange,
-                                  text: String(format: "%.0f ms", model.general.endFade),
+                AnyView(SliderRow(name: "Stretch", value: $model.endStretch, range: endStretchRange,
+                                  text: String(format: "%.0f ms", model.general.endStretch),
                                   changed: model.changed)),
-                AnyView(SliderRow(name: "Max push", value: $model.endPush, range: endPushRange,
-                                  text: String(format: "%.0f%%", model.general.endPush),
+                AnyView(SliderRow(name: "Max speed", value: $model.endSpeed,
+                                  range: endSpeedRange.lowerBound / 10...(endSpeedRange.upperBound + 50) / 10,
+                                  text: model.general.endSpeed >= 0
+                                      ? String(format: "%.0f cm/s", model.general.endSpeed / 10) : "no limit",
                                   changed: model.changed)),
             ] : []), joined: [1, 2])
             // A gain goes with the speeds above it, and both with what says which way

@@ -72,15 +72,19 @@ final class PanelTests: XCTestCase {
         model.slowAtEnd = true
         model.changed()
         XCTAssertTrue(model.settings.general.slowAtEnd)
-        XCTAssertEqual(model.settings.general.endFade, 100)
-        model.endFade = 204
+        XCTAssertEqual(model.settings.general.endStretch, 100)
+        model.endStretch = 204
         model.changed()
-        XCTAssertEqual(model.settings.general.endFade, 200)
-        XCTAssertEqual(model.settings.general.endPush, 200)
-        model.endPush = 148
+        XCTAssertEqual(model.settings.general.endStretch, 200)
+        XCTAssertEqual(model.settings.general.endSpeed, 1500)
+        XCTAssertEqual(model.endSpeed, 150)  // shown in cm/s
+        model.endSpeed = 204
         model.changed()
-        XCTAssertEqual(model.settings.general.endPush, 150)
-        (model.endFade, model.endPush) = (100, 200)
+        XCTAssertEqual(model.settings.general.endSpeed, 2050)
+        model.endSpeed = 305  // the slider's last step: no limit
+        model.changed()
+        XCTAssertEqual(model.settings.general.endSpeed, -1)
+        (model.endStretch, model.endSpeed) = (100, 150)
         model.slowAtEnd = false
         model.changed()
 

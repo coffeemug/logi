@@ -24,12 +24,6 @@ public final class Pump {
         set { scroller.look = newValue }
     }
 
-    /// How tall what shows of the page is, in points, if that is known.
-    public var pageHeight: Double? {
-        get { scroller.pageHeight }
-        set { scroller.pageHeight = newValue }
-    }
-
     public init(scroller: Scroller, countsPerRotation: Int) {
         self.scroller = scroller
         self.countsPerRotation = Double(countsPerRotation)
@@ -265,7 +259,6 @@ public final class Controller: @unchecked Sendable {
                     edges.touch(now: now)
                 }
                 pump.look = edges.look(now: now)
-                pump.pageHeight = edges.height(now: now)
             } else {
                 pump.look = .notAsked
             }

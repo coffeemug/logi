@@ -8,7 +8,7 @@ let tick = 1.0 / 120        // emit cadence while scrolling (seconds)
 let endTimeout = 0.10       // no wheel input for this long -> gesture ended
 let smoothRise = 0.15       // how gradually the smoothing lengthens again as the wheel slows (seconds)
 let reversal = 3            // wheel counts the other way that make a change of direction
-let faded = 0.01            // a wheel slowed at a page's end to this much of itself has stopped
+let snapAt = 0.05           // a page's end lets go of a wheel that can stretch it by no more than this share
 
 public enum Phase: Int {
     case began = 1, changed = 2, ended = 4
@@ -88,11 +88,10 @@ public final class Scroller {
     public var turning = 0.0      // the same in rotations per second, which the acceleration goes by
     private var away = false      // the wheel last turned away from the hand
     public var look = Look.notAsked  // what is known of where the page is; set by the caller
-    public var pageHeight: Double?   // and of how tall what shows of it is, in points
-    /// The end of the page that the wheel is pushing it into, since when, and how far
-    /// (pixels) it has pushed since: from then the wheel counts for less and less.
+    /// The end of the page that the wheel is pushing it into, how far (pixels) it has
+    /// stretched it past that end, and whether the page has snapped back since.
     /// See wheel().
-    private var slowed: (end: PageEnd, since: Double, pushed: Double)?
+    private var slowed: (end: PageEnd, pushed: Double, snapped: Bool)?
     private var back = 0          // wheel counts since, running back from that end
     private var backed = 0.0      // and the pixels they came to
     private var lastWheel = 0.0   // when the wheel last turned, passed on or not
@@ -120,21 +119,36 @@ public final class Scroller {
     public var slowedAt: PageEnd? { slowed?.end }
 
     /// How much of the wheel's turning is passed on now: all of it (1), but for a
-    /// wheel pushing a page into its end. That halves with every half-life (a
-    /// setting) since the page was found there. And it falls off with how far the
-    /// page has been pushed since, to nothing at the limit, which is a part
-    /// (another setting) of the height that shows of the page: time alone lets a
-    /// fast wheel push a page a long way, off the screen in a small window.
-    public func share(now: Double) -> Double {
+    /// wheel stretching a page past its end.
+    ///
+    /// That is as a rubber band: the further it is stretched, the harder it is to
+    /// stretch further. A wheel can hold the page stretched as far as it would have
+    /// moved it in a set time (the setting), so a faster wheel stretches it further;
+    /// and the nearer the page is to that, the less of the wheel is passed on. The
+    /// stretch then nears its most at a rate that is the same for any speed, so the
+    /// page is held about as long whether it was hit fast or slowly.
+    ///
+    /// The wheel is taken to be moving the page no faster than a set speed (another
+    /// setting): see geared().
+    public var share: Double {
         guard let slowed else { return 1 }
+        if slowed.snapped { return 0 }
         let general = settings.general
-        let halfLife = general.endFadeSeconds
-        var share = halfLife > 0 ? pow(0.5, max(now - slowed.since, 0) / halfLife) : 0
-        if let pageHeight {
-            let limit = general.endPushPart * pageHeight
-            share *= limit > 0 ? max(1 - slowed.pushed / limit, 0) : 0
+        var speed = pageSpeed(general)
+        if let most = general.endSpeedLimit {
+            speed = min(speed, most)
         }
-        return share
+        let most = general.endStretchSeconds * speed * pointsPerMM  // pixels
+        return most > 0 ? max(1 - slowed.pushed / most, 0) : 0
+    }
+
+    /// What a wheel stretching a page past its end is geared down by, to move it no
+    /// faster than the most it may there (a setting): 1 if it is no faster than that.
+    /// The speed is the page's, so after the gear ratio and the acceleration.
+    private func geared(_ general: General) -> Double {
+        let speed = pageSpeed(general)
+        guard let most = general.endSpeedLimit, speed > most else { return 1 }
+        return most / speed
     }
 
     public func wheel(_ counts: Int, now: Double) {
@@ -152,11 +166,13 @@ public final class Scroller {
             * general.gain(at: turning, away: away) * pointsPerMM
         // A page that is at its end has nowhere to go, and a wheel still spinning that
         // way only holds it pushed past the end for as long as it spins. So from when
-        // the page is found at the end the wheel is turning it towards, the wheel is
-        // made to count for less and less, as if it were slowing down by itself, and
-        // then for nothing: the scroll ends, and the page settles. That lasts until
-        // the wheel has been turned back by more than a wobble, or has stopped, or
-        // the page is no longer at that end (or no longer says).
+        // the page is found at the end the wheel is turning it towards, the wheel
+        // stretches it as it would a rubber band (see share). When the wheel can
+        // stretch it no further, because it has got there or because it has slowed,
+        // the page snaps back: the scroll ends, the page settles, and no more of the
+        // wheel is passed on. That lasts until the wheel has been turned back by
+        // more than a wobble, or has stopped, or the page is no longer at that end
+        // (or no longer says).
         let quiet = now - lastWheel > endTimeout
         lastWheel = now
         let towards: PageEnd = pixels > 0 ? .top : .bottom  // up is positive
@@ -167,7 +183,7 @@ public final class Scroller {
             case .at(let ends): free = free || !ends.contains(end)
             case .notAsked: break
             }
-            let share = share(now: now)
+            let share = share
             if !free && towards != end {
                 back += abs(counts)
                 backed += pixels
@@ -187,13 +203,23 @@ public final class Scroller {
                 }
             } else if !free {
                 (back, backed) = (0, 0.0)
-                pixels *= share
+                pixels *= share * geared(general)
                 slowed?.pushed += abs(pixels)
             }
             if free {
                 (slowed, back, backed) = (nil, 0, 0.0)
-            } else if share < faded {
-                return  // as good as stopped: with nothing coming, the scroll ends
+            } else if share < snapAt {
+                if slowed?.snapped == false {
+                    // Snapped back: the scroll ends now, and what the smoothing
+                    // still owed the page is dropped.
+                    slowed?.snapped = true
+                    (pending, carry) = (0.0, 0.0)
+                    if active {
+                        poster.post(pixels: 0, phase: .ended, horizontal: false)
+                        active = false
+                    }
+                }
+                return
             }
         }
         lastInput = now
@@ -217,11 +243,11 @@ public final class Scroller {
     }
 
     /// Note that the page is at the end the wheel is turning it towards: the wheel
-    /// is slowed from now.
+    /// stretches it from now.
     private func noteEnd(_ general: General, now: Double) {
         if slowed == nil, general.slowAtEnd, let heading, case .at(let ends) = look,
            ends.contains(heading) {
-            (slowed, back, backed) = ((heading, now, 0.0), 0, 0.0)
+            (slowed, back, backed) = ((heading, 0.0, false), 0, 0.0)
         }
     }
 
@@ -264,7 +290,8 @@ public final class Scroller {
         }
         settings.setLive(smoothNow: self.smooth != 0 ? self.smooth : general.smoothSeconds,
                          trailing: abs(pending) / pointsPerMM,
-                         gain: idle ? 1 : general.gain(at: turning, away: away))
+                         gain: idle ? 1 : general.gain(at: turning, away: away),
+                         pageSpeed: idle ? 0 : pageSpeed(general))
     }
 
     /// The smoothing to use now (seconds), which is shorter the faster the wheel.
@@ -280,13 +307,18 @@ public final class Scroller {
     /// given up. When the smoothing lengthens, pending is left alone, so the page
     /// slows at once, as the wheel has; and it lengthens gradually, so a wobble in
     /// the speed reading doesn't make the page dip.
+    /// How fast the wheel is moving the page, in mm/s.
+    private func pageSpeed(_ s: General) -> Double {
+        speed * mmPerCount * s.ratio * s.gain(at: turning, away: away)
+    }
+
     private func adapt(_ dt: Double, _ s: General) -> Double {
         if s.smoothSeconds <= 0 {
             smooth = 0.0
             return 0.0
         }
         var target = s.smoothSeconds
-        let pageSpeed = speed * mmPerCount * s.ratio * s.gain(at: turning, away: away)  // mm/s
+        let pageSpeed = pageSpeed(s)
         if let trail = s.trailLimit, pageSpeed > 0 {
             target = min(target, max(trail / pageSpeed, min(s.floorSeconds, target)))
         }
