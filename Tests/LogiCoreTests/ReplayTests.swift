@@ -250,6 +250,80 @@ final class ReplayTests: XCTestCase {
         XCTAssertEqual(total(), 500)
     }
 
+    /// A spinning wheel scrolls the window the pointer was over when it began to. With
+    /// the pointer moved over another, nothing more is passed on, until the wheel has
+    /// stopped or turned back.
+    func testASpinStaysWithItsWindow() {
+        let settings = Settings()
+        var general = General()
+        general.smooth = 20
+        settings.general = general
+        let recorder = Recorder()
+        let scroller = Scroller(poster: recorder, screen: Fixed(density: 5), mmPerCount: 0.2,
+                                settings: settings, sign: 1)
+        var now = 0.0
+        func turn(_ counts: Int, times: Int) {
+            for _ in 0..<times {
+                now += 0.01
+                recorder.now = now
+                if counts != 0 { scroller.wheel(counts, now: now) }
+                if scroller.busy { scroller.tick(now: now) }
+            }
+        }
+        func total() -> Int { recorder.posts.reduce(0) { $0 + $1.pixels } }
+        func phases() -> [Int] { recorder.posts.map(\.phase).filter { $0 != 2 } }
+
+        // Which window isn't known at first; then it is, and the spin is that one's.
+        turn(10, times: 2)
+        scroller.under = 7
+        turn(10, times: 18)
+        let before = total()
+        XCTAssertGreaterThan(before, 150)
+        // Over another window: the scroll ends at once, what was owed is dropped,
+        // and no more is passed on, however long the wheel spins.
+        scroller.under = 8
+        turn(10, times: 50)
+        XCTAssertEqual(total(), before)
+        XCTAssertEqual(phases(), [1, 4])
+        XCTAssertFalse(scroller.busy)
+        // Not known for a moment: as it was.
+        let left = total()
+        scroller.under = nil
+        turn(10, times: 5)
+        XCTAssertEqual(total(), left)
+        // Back over the first, with the wheel still spinning: still nothing.
+        scroller.under = 7
+        turn(10, times: 20)
+        XCTAssertEqual(total(), left)
+        XCTAssertEqual(phases(), [1, 4])
+        // The wheel stops, and spins again there; over no window at all is then
+        // as over another.
+        turn(0, times: 20)
+        turn(10, times: 20)
+        XCTAssertGreaterThan(total(), left + 150)
+        XCTAssertEqual(phases(), [1, 4, 1])
+        scroller.under = 0
+        let middle = total()
+        turn(10, times: 20)
+        XCTAssertEqual(total(), middle)
+        // A wobble back doesn't make the spin the other window's; turning back does.
+        scroller.under = 8
+        turn(-2, times: 1)
+        turn(10, times: 5)
+        XCTAssertEqual(total(), middle)
+        turn(-10, times: 20)
+        XCTAssertLessThan(total(), middle - 150)
+        XCTAssertEqual(phases(), [1, 4, 1, 4, 1])
+        // And so does stopping: the next spin is for the window the pointer is over.
+        turn(0, times: 20)
+        scroller.under = 7
+        recorder.posts = []
+        turn(10, times: 20)
+        turn(0, times: 20)
+        XCTAssertGreaterThan(total(), 150)
+        XCTAssertEqual(phases(), [1, 4])
+    }
+
     func testAcceleration() {
         var general = General()
         XCTAssertEqual(general.gain(at: 20), 1)  // off

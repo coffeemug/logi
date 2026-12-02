@@ -96,6 +96,11 @@ public final class Scroller {
     private var backed = 0.0      // and the pixels they came to
     private var lastWheel = 0.0   // when the wheel last turned, passed on or not
     private var heading: PageEnd? // the end the wheel is turning the page towards; nil = it isn't turning
+    public var under: Int?        // the window the pointer is over, if that is known; set by the caller
+    private var home: Int?        // the window this spin of the wheel scrolls: the one it began over
+    /// The pointer has left that window while the wheel spins: which way the wheel
+    /// was turning then, and the counts it has turned back since. See stray().
+    private var strayed: (up: Bool, back: Int)?
     private var smooth = 0.0      // the smoothing in effect now (seconds); 0 = not yet worked out
     private var against = 0       // wheel counts now running against what is pending
     private var turned = 0.0      // and the pixels they came to
@@ -178,6 +183,18 @@ public final class Scroller {
         // (or no longer says).
         let quiet = now - lastWheel > endTimeout
         lastWheel = now
+        if quiet {
+            (home, strayed) = (nil, nil)  // a new spin: it scrolls the window it begins over
+        }
+        stray(up: counts > 0)
+        if var gone = strayed {
+            // Turned back by more than a wobble: a new spin, for the window the
+            // pointer is over now.
+            gone.back = (counts > 0) != gone.up ? gone.back + abs(counts) : 0
+            strayed = gone
+            if gone.back < reversal { return }
+            (home, strayed) = (under, nil)
+        }
         let towards: PageEnd = pixels > 0 ? .top : .bottom  // up is positive
         if let end = slowed?.end {
             var free = quiet || !general.slowAtEnd
@@ -254,10 +271,36 @@ public final class Scroller {
         }
     }
 
+    /// A wheel that is spinning scrolls the window the pointer was over when it began
+    /// to. The system sends each scroll event to whatever the pointer is over then,
+    /// so when the pointer leaves that window nothing more is passed on: the scroll
+    /// ends, and what the smoothing still owed is dropped. (It can't be paid to the
+    /// window it was owed: an event sent to a place on the screen takes the pointer
+    /// there.) That lasts until the wheel has stopped or turned back, even if the
+    /// pointer is brought back over the window meanwhile.
+    private func stray(up: Bool) {
+        guard let under else { return }  // not known now: as it was
+        guard let home else {
+            self.home = under
+            return
+        }
+        if under != home && strayed == nil {
+            strayed = (up, 0)
+            (pending, carry) = (0.0, 0.0)
+            (slowed, back, backed) = (nil, 0, 0.0)
+            (against, turned) = (0, 0.0)
+            if active {
+                poster.post(pixels: 0, phase: .ended, horizontal: false)
+                active = false
+            }
+        }
+    }
+
     public func tick(now: Double) {
         let dt = min(now - lastTick, 0.1)
         lastTick = now
         let general = settings.general
+        stray(up: away)
         let idle = now - lastInput > endTimeout
         let smooth = adapt(dt, general)
         // The answer about where the page is comes a moment after the wheel's counts.

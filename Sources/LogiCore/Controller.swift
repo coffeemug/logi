@@ -19,6 +19,11 @@ public final class Pump {
     public var busy: Bool { scroller.busy }
 
     /// What is known of where the page is: the scroller goes by it.
+    public var under: Int? {
+        get { scroller.under }
+        set { scroller.under = newValue }
+    }
+
     public var look: Look {
         get { scroller.look }
         set { scroller.look = newValue }
@@ -89,6 +94,7 @@ public final class Controller: @unchecked Sendable {
     private let screen: Density
     private let sideOutput: SideOutput
     private let edges: EdgeWatcher
+    private let windows: WindowWatcher
     private let stop = StopFlag()
     private let lock = NSLock()
     private var driving: Set<UInt64> = []   // devices with a thread now
@@ -96,16 +102,19 @@ public final class Controller: @unchecked Sendable {
     private let threads = DispatchGroup()
 
     public init(settings: Settings, poster: Poster, screen: Density = Screen(),
-                sideOutput: SideOutput = SystemSideOutput(), probe: PageProbe = AXPageProbe()) {
+                sideOutput: SideOutput = SystemSideOutput(), probe: PageProbe = AXPageProbe(),
+                windowProbe: WindowProbe = CGWindowProbe()) {
         self.settings = settings
         self.poster = poster
         self.screen = screen
         self.sideOutput = sideOutput
         edges = EdgeWatcher(probe: probe)
+        windows = WindowWatcher(probe: windowProbe)
     }
 
     public func start() {
         edges.start()
+        windows.start()
         threads.enter()
         Thread { [self] in
             control()
@@ -117,6 +126,7 @@ public final class Controller: @unchecked Sendable {
     public func shutdown() {
         stop.set()
         edges.stop()
+        windows.stop()
         _ = threads.wait(timeout: .now() + 5)
     }
 
@@ -262,6 +272,12 @@ public final class Controller: @unchecked Sendable {
             } else {
                 pump.look = .notAsked
             }
+            // The window the pointer is over: a spinning wheel scrolls only the one
+            // it began in.
+            if (counts ?? 0) != 0 {
+                windows.touch(now: now)
+            }
+            pump.under = windows.window(now: now)
             pump.step(counts, now: now)
             // The window shows the mouse that last scrolled.
             settings.report(pump.stats, mouse: mouse, scrolled: (counts ?? 0) != 0)
