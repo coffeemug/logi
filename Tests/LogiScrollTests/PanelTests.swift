@@ -76,6 +76,19 @@ final class PanelTests: XCTestCase {
         model.endStretch = 204
         model.changed()
         XCTAssertEqual(model.settings.general.endStretch, 200)
+        XCTAssertEqual(model.settings.general.endStretchTo, 200)  // never the shorter of the two
+        model.endStretchTo = 296
+        model.changed()
+        XCTAssertEqual(model.settings.general.endStretchTo, 300)
+        XCTAssertEqual(model.endStretchText, "200\u{2013}300")
+        XCTAssertEqual(model.settings.general.endSpeedFrom, 500)
+        XCTAssertEqual(model.endSpeedFrom, 50)  // shown in cm/s
+        XCTAssertEqual(model.endRampText, "50\u{2013}150")
+        (model.endSpeedFrom, model.endSpeedTo) = (98, 452)
+        model.changed()
+        XCTAssertEqual(model.settings.general.endSpeedFrom, 1000)
+        XCTAssertEqual(model.settings.general.endSpeedTo, 4500)
+        XCTAssertEqual(model.endSpeedText, "150")
         XCTAssertEqual(model.settings.general.endSpeed, 1500)
         XCTAssertEqual(model.endSpeed, 150)  // shown in cm/s
         model.endSpeed = 204
@@ -84,7 +97,9 @@ final class PanelTests: XCTestCase {
         model.endSpeed = 305  // the slider's last step: no limit
         model.changed()
         XCTAssertEqual(model.settings.general.endSpeed, -1)
-        (model.endStretch, model.endSpeed) = (100, 150)
+        XCTAssertEqual(model.endSpeedText, "no limit")
+        (model.endStretch, model.endStretchTo, model.endSpeed) = (100, 100, 150)
+        (model.endSpeedFrom, model.endSpeedTo) = (50, 150)
         model.slowAtEnd = false
         model.changed()
 

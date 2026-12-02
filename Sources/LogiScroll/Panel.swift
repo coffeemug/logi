@@ -103,7 +103,10 @@ final class PanelModel: ObservableObject {
     @Published var trail: Double  // the slider's last step past the range means no limit
     @Published var invert: Bool
     @Published var slowAtEnd: Bool
-    @Published var endStretch: Double
+    @Published var endStretch: Double    // for a slow wheel,
+    @Published var endStretchTo: Double  // and for a fast one
+    @Published var endSpeedFrom: Double  // in cm/s: up to where a wheel is a slow one,
+    @Published var endSpeedTo: Double    // and from where a fast one
     @Published var endSpeed: Double  // in cm/s; the slider's last step past the range means no limit
     @Published var accel: AccelMode
     @Published var both: Curve    // the acceleration when it is the same both ways,
@@ -126,6 +129,9 @@ final class PanelModel: ObservableObject {
         invert = general.invert
         slowAtEnd = general.slowAtEnd
         endStretch = general.endStretch
+        endStretchTo = general.endStretchTo
+        endSpeedFrom = general.endSpeedFrom / 10
+        endSpeedTo = general.endSpeedTo / 10
         endSpeed = (general.endSpeed >= 0 ? general.endSpeed : endSpeedRange.upperBound + 50) / 10
         accel = general.accel
         both = general.both
@@ -160,8 +166,11 @@ final class PanelModel: ObservableObject {
         g.invert = invert
         g.slowAtEnd = slowAtEnd
         g.endStretch = (endStretch / 10).rounded() * 10
+        g.endStretchTo = max((endStretchTo / 10).rounded() * 10, g.endStretch)
         let endSpeed = (self.endSpeed / 5).rounded() * 50  // steps of 5 cm/s, kept in mm/s
         g.endSpeed = endSpeed <= endSpeedRange.upperBound ? endSpeed : -1  // the last step: no limit
+        g.endSpeedFrom = (endSpeedFrom / 5).rounded() * 50
+        g.endSpeedTo = max((endSpeedTo / 5).rounded() * 50, g.endSpeedFrom)
         g.accel = accel
         (g.both, g.away, g.toward) = (rounded(both), rounded(away), rounded(toward))
         return g
@@ -185,6 +194,14 @@ final class PanelModel: ObservableObject {
     }
 
     func gainText(_ curve: Curve) -> String { String(format: "\u{00d7}%.1f", rounded(curve).gain) }
+
+    var endStretchText: String { String(format: "%.0f\u{2013}%.0f", general.endStretch, general.endStretchTo) }
+    var endRampText: String {
+        String(format: "%.0f\u{2013}%.0f", general.endSpeedFrom / 10, general.endSpeedTo / 10)
+    }
+    var endSpeedText: String {
+        general.endSpeed >= 0 ? String(format: "%.0f", general.endSpeed / 10) : "no limit"
+    }
 
     var floorText: String { general.floor != 0 ? String(format: "%.0f ms", general.floor) : "none" }
 
@@ -347,19 +364,25 @@ struct GeneralView: View {
         })
     }
 
-    /// The rows that set an acceleration: the wheel speeds it works between, and its gain.
-    private func rows(_ curve: Binding<Curve>) -> [AnyView] {
-        [AnyView(Row(name: "Speed, rot/s") {
-            RangeSlider(low: curve.from, high: curve.to, range: accelRange,
-                        gap: accelGap, changed: model.changed)
+    /// A row with a slider of two handles, and what they are at.
+    private func rangeRow(_ name: String, low: Binding<Double>, high: Binding<Double>,
+                          range: ClosedRange<Double>, gap: Double, text: String) -> AnyView {
+        AnyView(Row(name: name) {
+            RangeSlider(low: low, high: high, range: range, gap: gap, changed: model.changed)
                 .frame(width: 180, height: 18)
-            Text(model.speedText(curve.wrappedValue))
+            Text(text)
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .foregroundColor(.secondary)
                 .frame(width: 62, alignment: .trailing)
-        }),
+        })
+    }
+
+    /// The rows that set an acceleration: the wheel speeds it works between, and its gain.
+    private func rows(_ curve: Binding<Curve>) -> [AnyView] {
+        [rangeRow("Speed, rot/s", low: curve.from, high: curve.to, range: accelRange,
+                  gap: accelGap, text: model.speedText(curve.wrappedValue)),
          AnyView(SliderRow(name: "Gain", value: curve.gain, range: gainRange,
                            text: model.gainText(curve.wrappedValue), changed: model.changed))]
     }
@@ -394,15 +417,15 @@ struct GeneralView: View {
                 AnyView(ToggleRow(name: "Page edge bounce", isOn: $model.slowAtEnd,
                                   changed: model.changed)),
             ] + (model.slowAtEnd ? [
-                AnyView(SliderRow(name: "Stretch", value: $model.endStretch, range: endStretchRange,
-                                  text: String(format: "%.0f ms", model.general.endStretch),
-                                  changed: model.changed)),
-                AnyView(SliderRow(name: "Max speed", value: $model.endSpeed,
+                rangeRow("Stretch, ms", low: $model.endStretch, high: $model.endStretchTo,
+                         range: endStretchRange, gap: 0, text: model.endStretchText),
+                rangeRow("Speed, cm/s", low: $model.endSpeedFrom, high: $model.endSpeedTo,
+                         range: endRampRange.lowerBound / 10...endRampRange.upperBound / 10,
+                         gap: 0, text: model.endRampText),
+                AnyView(SliderRow(name: "Speed cap, cm/s", value: $model.endSpeed,
                                   range: endSpeedRange.lowerBound / 10...(endSpeedRange.upperBound + 50) / 10,
-                                  text: model.general.endSpeed >= 0
-                                      ? String(format: "%.0f cm/s", model.general.endSpeed / 10) : "no limit",
-                                  changed: model.changed)),
-            ] : []), joined: [1, 2])
+                                  text: model.endSpeedText, changed: model.changed)),
+            ] : []), joined: [1, 2, 3])
             // A gain goes with the speeds above it, and both with what says which way
             // they are for: no lines between them.
             Card(rows: acceleration, joined: model.accel == .same ? [2] : [2, 3, 5, 6])

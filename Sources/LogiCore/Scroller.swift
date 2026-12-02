@@ -123,7 +123,8 @@ public final class Scroller {
     ///
     /// That is as a rubber band: the further it is stretched, the harder it is to
     /// stretch further. A wheel can hold the page stretched as far as it would have
-    /// moved it in a set time (the setting), so a faster wheel stretches it further;
+    /// moved it in a set time (a setting, and longer for a faster wheel: see
+    /// General.endStretchSeconds), so a faster wheel stretches it further;
     /// and the nearer the page is to that, the less of the wheel is passed on. The
     /// stretch then nears its most at a rate that is the same for any speed, so the
     /// page is held about as long whether it was hit fast or slowly.
@@ -134,11 +135,13 @@ public final class Scroller {
         guard let slowed else { return 1 }
         if slowed.snapped { return 0 }
         let general = settings.general
-        var speed = pageSpeed(general)
+        let real = pageSpeed(general)
+        var speed = real
         if let most = general.endSpeedLimit {
             speed = min(speed, most)
         }
-        let most = general.endStretchSeconds * speed * pointsPerMM  // pixels
+        // How long goes by the wheel's own speed; how far, by what it is taken to be.
+        let most = general.endStretchSeconds(at: real) * speed * pointsPerMM  // pixels
         return most > 0 ? max(1 - slowed.pushed / most, 0) : 0
     }
 

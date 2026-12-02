@@ -9,6 +9,7 @@ public let trailRange = 1.0...20.0      // and how far the page may trail the wh
 public let floorRange = 0.0...30.0      // and the least smoothing the trail limit may cut down to (ms)
 public let endStretchRange = 0.0...500.0  // and how far a wheel may stretch a page past its end: as far as it moves it in this long (ms)
 public let endSpeedRange = 0.0...3000.0   // and the fastest a wheel is taken to move a page it stretches (mm/s)
+public let endRampRange = 0.0...6000.0    // and the page speeds that time may grow between (mm/s)
 public let accelRange = 0.0...20.0      // and the wheel speeds the acceleration works between (rotations/s)
 public let accelGap = 0.5               // the least there may be between those two speeds
 public let gainRange = 1.0...4.0        // and what the acceleration multiplies the gear ratio by at most
@@ -73,7 +74,10 @@ public struct General: Equatable {
     public var invert = false   // scroll opposite to the system's natural-scrolling setting
     public var slowAtEnd = false  // a wheel pushing a page into its end stretches it as a rubber band, which snaps back
     public var endStretch = 100.0 // by as far as it moves the page in this long, in ms; 0 = not at all
-    public var endSpeed = 1500.0  // and as if it moved the page no faster than this, in mm/s; -1 = no limit
+    public var endStretchTo = 100.0  // which grows to this long for a wheel moving the page faster,
+    public var endSpeedFrom = 500.0  // from this fast, in mm/s,
+    public var endSpeedTo = 1500.0   // to this fast
+    public var endSpeed = 1500.0  // and the wheel is taken to move the page no faster than this, in mm/s; -1 = no limit
     public var accel = AccelMode.off  // scrolling acceleration: the faster the wheel, the higher the gear
     public var both = Curve()   // how, when it is the same both ways
     public var away = Curve()   // and when it isn't: for a wheel flicked away from the hand,
@@ -97,7 +101,15 @@ public struct General: Equatable {
 
     var smoothSeconds: Double { smooth / 1000 }
     var floorSeconds: Double { floor / 1000 }
-    var endStretchSeconds: Double { endStretch / 1000 }
+    /// How long a wheel moving the page so fast (mm/s) can stretch it for, in seconds:
+    /// the shorter time up to one speed, the longer from the other, and between them
+    /// in proportion. The speed is the wheel's own, whatever it is taken to be at most.
+    func endStretchSeconds(at speed: Double) -> Double {
+        let to = endSpeedTo
+        let t = to > endSpeedFrom ? min(max((speed - endSpeedFrom) / (to - endSpeedFrom), 0), 1)
+            : speed >= to ? 1 : 0
+        return (endStretch + (endStretchTo - endStretch) * t) / 1000
+    }
     var endSpeedLimit: Double? { endSpeed >= 0 ? endSpeed : nil }
     var trailLimit: Double? { trail != 0 ? trail : nil }
 
@@ -105,7 +117,9 @@ public struct General: Equatable {
     var saved: [String: Any] {
         var all: [String: Any] = ["ratio": ratio, "smooth": smooth, "trail": trail, "floor": floor,
                                   "invert": invert, "slow_at_end": slowAtEnd,
-                                  "end_stretch": endStretch, "end_speed": endSpeed,
+                                  "end_stretch": endStretch, "end_stretch_to": endStretchTo,
+                                  "end_speed_from": endSpeedFrom, "end_speed_to": endSpeedTo,
+                                  "end_speed": endSpeed,
                                   "accel": accel.rawValue]
         all.merge(both.saved(General.bothNames)) { $1 }
         all.merge(away.saved(General.awayNames)) { $1 }
@@ -136,6 +150,11 @@ public struct General: Equatable {
         } else if let v = number("end_speed", endSpeedRange) {
             endSpeed = v
         }
+        // From before the time grew with the speed: the one time, at any speed.
+        endStretchTo = max(number("end_stretch_to", endStretchRange) ?? endStretch, endStretch)
+        if let v = number("end_speed_from", endRampRange) { endSpeedFrom = v }
+        if let v = number("end_speed_to", endRampRange) { endSpeedTo = v }
+        endSpeedTo = max(endSpeedTo, endSpeedFrom)
         if let v = saved["accel"] as? String {
             accel = AccelMode(rawValue: v) ?? .off
         } else if let v = saved["accel"] as? NSNumber {  // from when it was only on or off

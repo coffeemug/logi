@@ -151,7 +151,24 @@ final class ReplayTests: XCTestCase {
         XCTAssertTrue((40 + 46...40 + 50).contains(total()), "\(total())")
         XCTAssertEqual(recorder.posts.last!.time - capped, held[0], accuracy: 0.011)
         turn(0, times: 20)
-        general.endSpeed = -1  // no limit
+        // The time grows with the speed: 100 ms up to 100 mm/s (500 pixels a second),
+        // 300 ms from 300 mm/s (1500), and between them in proportion. A wheel at 500
+        // stretches the page by 50 pixels, one at 1000 by the 200 it moves in 200 ms,
+        // and one at 4000 by the 1200 it moves in 300. With the wheel taken to move
+        // it no faster than 1000 a second, that one stretches it by 300: the time is
+        // by its own speed, and how far by the most it may be.
+        (general.endStretchTo, general.endSpeedFrom, general.endSpeedTo) = (300, 100, 300)
+        settings.general = general
+        for (counts, most, cap) in [(5, 50, -1.0), (10, 200, -1), (40, 1200, -1), (40, 300, 200)] {
+            general.endSpeed = cap
+            settings.general = general
+            recorder.posts = []
+            turn(counts, times: 400)
+            XCTAssertEqual(scroller.share, 0)
+            XCTAssertTrue((most * 93 / 100...most).contains(total() - counts), "\(counts): \(total())")
+            turn(0, times: 20)
+        }
+        (general.endStretchTo, general.endSpeed) = (100, -1)  // one time, and no limit
         settings.general = general
 
         // A wheel that slows lets the page go at once: it can no longer hold it.
@@ -215,7 +232,7 @@ final class ReplayTests: XCTestCase {
         }
 
         // No stretch: let go at once, after the counts that found the page there.
-        general.endStretch = 0
+        (general.endStretch, general.endStretchTo) = (0, 0)
         settings.general = general
         scroller.look = .at([.top])
         recorder.posts = []
