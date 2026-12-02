@@ -20,6 +20,9 @@ public enum Look: Equatable {
 public protocol PageProbe {
     /// None if it is somewhere in between; nil if that can't be told.
     func ends() -> Set<PageEnd>?
+    /// How tall what shows of that page is, in points, as of the last answer. nil if
+    /// that isn't known.
+    var height: Double? { get }
 }
 
 /// Asks the app under the pointer, through the Accessibility API: the scroll area
@@ -35,6 +38,7 @@ public final class AXPageProbe: PageProbe {
     // Finding the scroll bar takes a call to the app for every element on the way
     // up to it. So it is kept, for as long as the pointer stays where it was.
     private var bar: AXUIElement?
+    public private(set) var height: Double?  // of the scroll area the bar is in
     private var point = CGPoint.zero
     private var found = 0.0
 
@@ -49,7 +53,7 @@ public final class AXPageProbe: PageProbe {
             (bar, point, found) = (scrollBar(at: pointer), pointer, now)
         }
         guard let bar, let value = attribute(bar, kAXValueAttribute) as? NSNumber else {
-            self.bar = nil
+            (self.bar, height) = (nil, nil)
             return nil
         }
         // A page pulled past its end reads beyond 0 or 1.
@@ -84,6 +88,7 @@ public final class AXPageProbe: PageProbe {
     /// The up-and-down scroll bar of the scroll area the point is in. nil if the
     /// nearest scroll area has none: what scrolls there can't be asked where it is.
     private func scrollBar(at point: CGPoint) -> AXUIElement? {
+        height = nil
         if ownWindow(at: point) { return nil }
         var found: AXUIElement?
         guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &found) == .success
@@ -96,6 +101,11 @@ public final class AXPageProbe: PageProbe {
             if attribute(at, kAXRoleAttribute) as? String == kAXScrollAreaRole as String {
                 guard let bar = attribute(at, kAXVerticalScrollBarAttribute),
                       CFGetTypeID(bar) == AXUIElementGetTypeID() else { return nil }
+                var size = CGSize.zero
+                if let value = attribute(at, kAXSizeAttribute), CFGetTypeID(value) == AXValueGetTypeID(),
+                   AXValueGetValue(value as! AXValue, .cgSize, &size), size.height > 0 {
+                    height = Double(size.height)
+                }
                 return (bar as! AXUIElement)
             }
             guard let parent = attribute(at, kAXParentAttribute),
@@ -109,14 +119,14 @@ public final class AXPageProbe: PageProbe {
 /// Keeps asking a probe, on a thread of its own, for as long as a wheel is turning:
 /// the asking can take a while, and a wheel's thread mustn't wait for it.
 public final class EdgeWatcher: @unchecked Sendable {
-    static let every = 0.03     // how often the probe is asked while a wheel turns (seconds)
+    static let every = 0.01     // how often the probe is asked while a wheel turns (seconds)
     static let linger = 0.5     // which is for this long after it last did
     static let fresh = 0.3      // an answer older than this isn't gone by
 
     private let probe: PageProbe
     private let condition = NSCondition()
     private var wanted = -1.0   // when a wheel last turned
-    private var answer: (ends: Set<PageEnd>?, at: Double) = (nil, -1)
+    private var answer: (ends: Set<PageEnd>?, height: Double?, at: Double) = (nil, nil, -1)
     private var stopped = false
 
     public init(probe: PageProbe) {
@@ -139,11 +149,19 @@ public final class EdgeWatcher: @unchecked Sendable {
         return answer.ends.map { .at($0) } ?? .cantTell
     }
 
+    /// How tall what shows of that page is, in points, if that is known now.
+    public func height(now: Double) -> Double? {
+        condition.lock()
+        defer { condition.unlock() }
+        return now - answer.at > EdgeWatcher.fresh ? nil : answer.height
+    }
+
     /// Take an answer from the probe now. The thread does this; tests do it themselves.
     public func ask(now: Double) {
         let ends = probe.ends()
+        let height = probe.height
         condition.lock()
-        answer = (ends, now)
+        answer = (ends, height, now)
         condition.unlock()
     }
 

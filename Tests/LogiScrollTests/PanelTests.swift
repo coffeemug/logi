@@ -76,7 +76,11 @@ final class PanelTests: XCTestCase {
         model.endFade = 204
         model.changed()
         XCTAssertEqual(model.settings.general.endFade, 200)
-        model.endFade = 100
+        XCTAssertEqual(model.settings.general.endPush, 200)
+        model.endPush = 148
+        model.changed()
+        XCTAssertEqual(model.settings.general.endPush, 150)
+        (model.endFade, model.endPush) = (100, 200)
         model.slowAtEnd = false
         model.changed()
 

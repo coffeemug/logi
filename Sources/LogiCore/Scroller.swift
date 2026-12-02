@@ -88,9 +88,11 @@ public final class Scroller {
     public var turning = 0.0      // the same in rotations per second, which the acceleration goes by
     private var away = false      // the wheel last turned away from the hand
     public var look = Look.notAsked  // what is known of where the page is; set by the caller
-    /// The end of the page that the wheel is pushing it into, and since when: from
-    /// then the wheel counts for less and less. See wheel().
-    private var slowed: (end: PageEnd, since: Double)?
+    public var pageHeight: Double?   // and of how tall what shows of it is, in points
+    /// The end of the page that the wheel is pushing it into, since when, and how far
+    /// (pixels) it has pushed since: from then the wheel counts for less and less.
+    /// See wheel().
+    private var slowed: (end: PageEnd, since: Double, pushed: Double)?
     private var back = 0          // wheel counts since, running back from that end
     private var backed = 0.0      // and the pixels they came to
     private var lastWheel = 0.0   // when the wheel last turned, passed on or not
@@ -118,12 +120,21 @@ public final class Scroller {
     public var slowedAt: PageEnd? { slowed?.end }
 
     /// How much of the wheel's turning is passed on now: all of it (1), but for a
-    /// wheel pushing a page into its end, which halves with every half-life (the
-    /// setting) since the page was found there.
+    /// wheel pushing a page into its end. That halves with every half-life (a
+    /// setting) since the page was found there. And it falls off with how far the
+    /// page has been pushed since, to nothing at the limit, which is a part
+    /// (another setting) of the height that shows of the page: time alone lets a
+    /// fast wheel push a page a long way, off the screen in a small window.
     public func share(now: Double) -> Double {
         guard let slowed else { return 1 }
-        let halfLife = settings.general.endFadeSeconds
-        return halfLife > 0 ? pow(0.5, max(now - slowed.since, 0) / halfLife) : 0
+        let general = settings.general
+        let halfLife = general.endFadeSeconds
+        var share = halfLife > 0 ? pow(0.5, max(now - slowed.since, 0) / halfLife) : 0
+        if let pageHeight {
+            let limit = general.endPushPart * pageHeight
+            share *= limit > 0 ? max(1 - slowed.pushed / limit, 0) : 0
+        }
+        return share
     }
 
     public func wheel(_ counts: Int, now: Double) {
@@ -162,15 +173,22 @@ public final class Scroller {
                 backed += pixels
                 if back >= reversal {
                     // Turned back: those counts are passed on whole, and what was
-                    // still owed the old way is dropped.
+                    // still owed the old way is dropped. The way back is a scroll
+                    // of its own: one that was pushing a page into its end isn't
+                    // always let turn round (Finder, at the bottom, doesn't).
                     (free, pixels) = (true, backed)
                     (pending, carry) = (0.0, 0.0)
+                    if active {
+                        poster.post(pixels: 0, phase: .ended, horizontal: false)
+                        active = false
+                    }
                 } else {
                     pixels = 0.0  // held until it is known to be more than a wobble
                 }
             } else if !free {
                 (back, backed) = (0, 0.0)
                 pixels *= share
+                slowed?.pushed += abs(pixels)
             }
             if free {
                 (slowed, back, backed) = (nil, 0, 0.0)
@@ -203,7 +221,7 @@ public final class Scroller {
     private func noteEnd(_ general: General, now: Double) {
         if slowed == nil, general.slowAtEnd, let heading, case .at(let ends) = look,
            ends.contains(heading) {
-            (slowed, back, backed) = ((heading, now), 0, 0.0)
+            (slowed, back, backed) = ((heading, now, 0.0), 0, 0.0)
         }
     }
 

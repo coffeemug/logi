@@ -104,6 +104,7 @@ final class PanelModel: ObservableObject {
     @Published var invert: Bool
     @Published var slowAtEnd: Bool
     @Published var endFade: Double
+    @Published var endPush: Double
     @Published var accel: AccelMode
     @Published var both: Curve    // the acceleration when it is the same both ways,
     @Published var away: Curve    // and when it isn't: flicking away from the hand,
@@ -125,6 +126,7 @@ final class PanelModel: ObservableObject {
         invert = general.invert
         slowAtEnd = general.slowAtEnd
         endFade = general.endFade
+        endPush = general.endPush
         accel = general.accel
         both = general.both
         away = general.away
@@ -158,6 +160,7 @@ final class PanelModel: ObservableObject {
         g.invert = invert
         g.slowAtEnd = slowAtEnd
         g.endFade = (endFade / 10).rounded() * 10
+        g.endPush = (endPush / 5).rounded() * 5
         g.accel = accel
         (g.both, g.away, g.toward) = (rounded(both), rounded(away), rounded(toward))
         return g
@@ -380,19 +383,22 @@ struct GeneralView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // The half-life goes with the switch above it: no line between them.
+            Card(SliderRow(name: "Scrolling speed", value: $model.ratio, range: ratioRange,
+                           text: model.ratioText, changed: model.changed),
+                 ToggleRow(name: "Invert direction", isOn: $model.invert, changed: model.changed))
+            // Slowing the wheel at a page's ends. The half-life and the limit go with
+            // the switch above them: no lines between them.
             Card(rows: [
-                AnyView(SliderRow(name: "Scrolling speed", value: $model.ratio, range: ratioRange,
-                                  text: model.ratioText, changed: model.changed)),
-                AnyView(ToggleRow(name: "Invert direction", isOn: $model.invert, changed: model.changed)),
                 AnyView(ToggleRow(name: "Slow the wheel at the ends of a page", isOn: $model.slowAtEnd,
                                   changed: model.changed)),
             ] + (model.slowAtEnd ? [
-                AnyView(SliderRow(name: "Halving its speed every", value: $model.endFade,
-                                  range: endFadeRange,
+                AnyView(SliderRow(name: "Halving speed", value: $model.endFade, range: endFadeRange,
                                   text: String(format: "%.0f ms", model.general.endFade),
                                   changed: model.changed)),
-            ] : []), joined: [3])
+                AnyView(SliderRow(name: "Max push", value: $model.endPush, range: endPushRange,
+                                  text: String(format: "%.0f%%", model.general.endPush),
+                                  changed: model.changed)),
+            ] : []), joined: [1, 2])
             // A gain goes with the speeds above it, and both with what says which way
             // they are for: no lines between them.
             Card(rows: acceleration, joined: model.accel == .same ? [2] : [2, 3, 5, 6])

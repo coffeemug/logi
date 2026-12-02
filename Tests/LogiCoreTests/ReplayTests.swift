@@ -81,7 +81,7 @@ final class ReplayTests: XCTestCase {
     func testSlowingAtTheEndOfAPage() {
         let settings = Settings()
         var general = General()
-        (general.smooth, general.slowAtEnd, general.endFade) = (0, true, 100)
+        (general.smooth, general.slowAtEnd, general.endFade, general.endPush) = (0, true, 100, 0)
         settings.general = general
         let recorder = Recorder()
         // 1 count = 1 pixel, and a wheel counting up moves the page up.
@@ -153,6 +153,7 @@ final class ReplayTests: XCTestCase {
         turn(-10, times: 10)
         XCTAssertNil(scroller.slowedAt)
         XCTAssertEqual(total(), pushed - 100)
+        XCTAssertEqual(phases(), [1, 4, 1])  // and as a scroll of its own
         turn(0, times: 30)
 
         // The wheel stopping lets the next push start whole again.
@@ -186,6 +187,39 @@ final class ReplayTests: XCTestCase {
         turn(10, times: 100)
         XCTAssertEqual(total(), 10)
         XCTAssertEqual(phases(), [1, 4])
+        turn(0, times: 20)
+
+        // A limit to how far the page is pushed: 20% of the 500 points that show of
+        // it is 100 pixels, which a fast wheel comes up to as a slow one does, after
+        // the counts that found the page there. Its height not known: no limit.
+        (general.endFade, general.endPush) = (1e9, 20)
+        settings.general = general
+        recorder.posts = []
+        turn(10, times: 50)
+        XCTAssertTrue((499...500).contains(total()), "\(total())")  // but for the long half-life
+        turn(0, times: 20)
+        scroller.pageHeight = 500
+        for counts in [10, 40] {
+            recorder.posts = []
+            turn(counts, times: 300)
+            XCTAssertTrue((counts + 95...counts + 100).contains(total()), "\(counts): \(total())")
+            XCTAssertEqual(phases(), [1, 4])
+            turn(0, times: 20)
+        }
+        // Both together: less than either alone.
+        general.endFade = 100
+        settings.general = general
+        recorder.posts = []
+        turn(10, times: 300)
+        XCTAssertTrue((50...90).contains(total()), "\(total())")
+        turn(0, times: 20)
+
+        // No push allowed: cut off at once.
+        general.endPush = 0
+        settings.general = general
+        recorder.posts = []
+        turn(10, times: 100)
+        XCTAssertEqual(total(), 10)
         turn(0, times: 20)
 
         // With the setting off, nothing is slowed.
