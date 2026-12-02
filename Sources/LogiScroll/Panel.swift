@@ -489,55 +489,65 @@ struct PageItem: View {
 }
 
 struct PanelView: View {
+    static let height: CGFloat = 600  // the window's; a list or a page longer than that scrolls
+
     @ObservedObject var model: PanelModel
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
-            // General, a gap, then the mice in name order.
-            VStack(alignment: .leading, spacing: 2) {
-                PageItem(name: PanelModel.generalPage, picked: model.picked == PanelModel.generalPage) {
-                    model.picked = PanelModel.generalPage
-                }
-                .padding(.bottom, 12)
-                ForEach(model.mice) { page in
-                    PageItem(name: page.id, picked: model.picked == page.id) {
-                        model.picked = page.id
+            // General, a gap, then the mice in name order. With many mice, it scrolls.
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 2) {
+                    PageItem(name: PanelModel.generalPage, picked: model.picked == PanelModel.generalPage) {
+                        model.picked = PanelModel.generalPage
+                    }
+                    .padding(.bottom, 12)
+                    ForEach(model.mice) { page in
+                        PageItem(name: page.id, picked: model.picked == page.id) {
+                            model.picked = page.id
+                        }
                     }
                 }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(10)
-            .padding(.top, 34)  // below the window's close and minimise buttons
+            .padding(.top, 44)  // below the window's close and minimise buttons
             .frame(width: 210)
             .frame(maxHeight: .infinity, alignment: .top)
             .background(SidebarMaterial())
             Divider()
             // The page: its name, then its settings, on a lighter ground than the list.
-            // Every page is as big as the General one, so the window keeps its size.
-            VStack(alignment: .leading, spacing: 12) {
+            // The name stays where it is, and the settings scroll under it if they are
+            // longer than the window.
+            VStack(alignment: .leading, spacing: 0) {
                 Text(model.picked)  // level with the window's buttons
                     .font(.system(size: 15, weight: .semibold))
-                    .padding(.leading, 4)
-                    .padding(.bottom, 4)
-                ZStack(alignment: .topLeading) {
-                    GeneralView(model: model)
-                        .opacity(model.picked == PanelModel.generalPage ? 1 : 0)
-                        .allowsHitTesting(model.picked == PanelModel.generalPage)
-                    if let page = model.mice.first(where: { $0.id == model.picked }) {
-                        MouseView(page: page)
+                    .padding(.leading, 24)
+                    .padding(.top, 13)
+                    .padding(.bottom, 12)
+                ScrollView(.vertical) {
+                    Group {
+                        if let page = model.mice.first(where: { $0.id == model.picked }) {
+                            MouseView(page: page)
+                        } else {
+                            GeneralView(model: model)
+                        }
                     }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 4)
+                    .padding(.bottom, 18)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 13)
-            .padding(.bottom, 18)
             .frame(width: 460)
-            .fixedSize(horizontal: false, vertical: true)
             .frame(maxHeight: .infinity, alignment: .top)
             .background(Color(nsColor: .controlBackgroundColor))
         }
-        // As wide as its contents, and as tall as the window: both grounds reach the
-        // window's top edge, under where its title bar would be, and its bottom.
+        // As wide as its contents, and of a set height: both grounds reach the window's
+        // top edge, under where its title bar would be, and its bottom.
         .fixedSize(horizontal: true, vertical: false)
+        .frame(height: PanelView.height)
         .ignoresSafeArea()
     }
 }
