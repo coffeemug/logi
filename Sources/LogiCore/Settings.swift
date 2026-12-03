@@ -367,6 +367,9 @@ public final class Mouse: @unchecked Sendable {
 /// What can change while running. The UI writes, the mice's threads read.
 public final class Settings: @unchecked Sendable {
     public let store: Store
+    /// Called, on a mouse's thread, when one of its buttons has changed what its
+    /// side wheel does. Set before any mouse is driven.
+    public var sideSwitched: (@Sendable (SideMode) -> Void)?
     private let lock = NSLock()
     private var current: General
     private var driven: [String: Mouse] = [:]  // the mice being driven now, by name

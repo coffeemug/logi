@@ -7,7 +7,7 @@ public let sideSmooth = 0.1    // its smoothing time (seconds)
 public let sideStep = 3        // its counts of smoothed turning to a step of the volume or brightness
 
 /// What turning the side wheel does.
-public enum SideMode: String, CaseIterable, Identifiable {
+public enum SideMode: String, CaseIterable, Identifiable, Sendable {
     case scroll, volume, brightness
 
     public var id: String { rawValue }

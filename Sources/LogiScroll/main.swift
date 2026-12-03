@@ -101,6 +101,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Permissions.listen()  // to read the mice; given along with Accessibility
         let settings = LogiCore.Settings(store: Store(path: Store.standard))
         print("# settings are kept in \(Store.standard.path)")
+        let overlay = SideOverlay()
+        settings.sideSwitched = { mode in
+            DispatchQueue.main.async { overlay.show(mode) }
+        }
         let interception = Interception(settings: settings, poster: ScrollPoster())
         self.interception = interception
         model = PanelModel(settings: settings)

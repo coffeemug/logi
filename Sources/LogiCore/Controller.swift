@@ -264,6 +264,7 @@ public final class Controller: @unchecked Sendable {
                         mouse.side = modes[((modes.firstIndex(of: mouse.side) ?? 0) + 1) % modes.count]
                         settings.store.saveMouse(mouse.id, name: mouse.name, ["side": mouse.side.rawValue])
                         print("# \(mouse.name): side wheel is now \(mouse.side.rawValue)")
+                        settings.sideSwitched?(mouse.side)
                     }
                 case .shortcut(let shortcut):
                     keys.key(shortcut, down: press.down)

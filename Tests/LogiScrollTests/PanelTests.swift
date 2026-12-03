@@ -195,6 +195,18 @@ final class PanelTests: XCTestCase {
             }
         }
 
+        // The display for a change of what the side wheel does.
+        let overlay = NSHostingView(rootView: SideOverlayView(mode: .volume).padding(20).background(Color.gray))
+        overlay.frame = CGRect(origin: .zero, size: overlay.fittingSize)
+        overlay.layoutSubtreeIfNeeded()
+        let overlayImage = try XCTUnwrap(overlay.bitmapImageRepForCachingDisplay(in: overlay.bounds))
+        overlay.cacheDisplay(in: overlay.bounds, to: overlayImage)
+        XCTAssertGreaterThan(overlayImage.pixelsWide, 200)
+        if let folder = ProcessInfo.processInfo.environment["LOGI_SHOTS"] {
+            try overlayImage.representation(using: .png, properties: [:])?
+                .write(to: URL(fileURLWithPath: folder).appendingPathComponent("side overlay.png"))
+        }
+
         let model = model()
         for (page, accel) in [(PanelModel.generalPage, AccelMode.same), (PanelModel.generalPage, .split)]
             + model.mice.map({ ($0.id, .split) }) {
