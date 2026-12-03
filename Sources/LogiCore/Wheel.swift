@@ -49,6 +49,18 @@ final class Wheel {
     /// Its diameter, which the mouse doesn't say and no specification gives: taken to
     /// be half the main wheel's.
     var sideDiameterMM: Double { Double(diameterMM) / 2 }
+    // The buttons that can be given something to do. One that is given something
+    // other than its own is diverted: its presses come here, and the mouse and the
+    // OS make nothing of them.
+    private let controlsIndex: UInt8?
+    let controls: [Button]          // those this mouse has, in the order they are shown
+    var actions: [Button: Action] = [:]      // what each does
+    private var diverted: [Button: Bool] = [:]  // as the mouse was last told
+    private var held: Set<Int> = []  // the diverted buttons that are down, by control ID
+    private var tapped = false      // the side wheel is saying it was tapped
+    /// Presses and releases of diverted buttons, and taps, since this was last
+    /// taken. A tap is a press and a release at once.
+    var presses: [(button: Button, down: Bool)] = []
 
     init(_ dev: Device) throws {
         self.dev = dev
@@ -116,6 +128,46 @@ final class Wheel {
             // fn 1: the reporting mode (1 = diverted), then whether it is inverted.
             thumbInvert = try dev.call(featureThumbWheel, 1)[1]
         }
+        // The buttons the mouse has, of those known here, that it will divert.
+        controlsIndex = try dev.feature(featureControls)
+        var has: Set<Button> = []
+        if controlsIndex != nil {
+            let count = Int(try dev.call(featureControls, 0)[0])
+            for at in 0..<count {
+                // fn 1: the control's ID, its task, then flags: 0x20 = can be diverted.
+                let info = try dev.call(featureControls, 1, [UInt8(at)])
+                let control = Int(info[0]) << 8 | Int(info[1])
+                if info[4] & 0x20 != 0, let button = Button.allCases.first(where: { $0.control == control }) {
+                    has.insert(button)
+                }
+            }
+        }
+        if thumbIndex != nil { has.insert(.tap) }
+        controls = Button.allCases.filter { has.contains($0) }
+        actions = LogiCore.actions(saved: nil, for: controls, sideWheel: thumbIndex != nil)
+    }
+
+    /// Have a button's presses sent here, or leave them to the mouse.
+    private func divertMessage(_ button: Button, _ on: Bool) -> [UInt8]? {
+        guard let control = button.control else { return nil }
+        // fn 3: the control, then flags: 1 = divert, 2 = and that is being set.
+        return [UInt8(control >> 8), UInt8(control & 0xFF), on ? 0x03 : 0x02, 0, 0]
+    }
+
+    private func wanted(_ button: Button) -> Bool {
+        button.diverted(for: actions[button] ?? button.usual)
+    }
+
+    /// A button whose presses go to the wrong place for what it now does, if any.
+    var misdirected: Button? {
+        controls.first { $0.control != nil && diverted[$0] != wanted($0) }
+    }
+
+    /// Set that right. Like setForce, doesn't wait for the reply.
+    func direct(_ button: Button, now: Double) throws {
+        guard let index = controlsIndex, let message = divertMessage(button, wanted(button)) else { return }
+        diverted[button] = wanted(button)
+        try send(index, 3, message, now: now)
     }
 
     /// The settings as the mouse has them now.
@@ -139,6 +191,7 @@ final class Wheel {
         var values: [String: Any] = ["force": force, "hires": hires]
         if let dpi { values["dpi"] = dpi }
         if hasThumbWheel { values["side"] = side.rawValue }
+        if !controls.isEmpty { values["buttons"] = savedActions(actions) }
         return values
     }
 
@@ -157,6 +210,7 @@ final class Wheel {
         if let value = kept["side"] as? String, let mode = SideMode(rawValue: value) {
             side = mode
         }
+        actions = LogiCore.actions(saved: kept["buttons"], for: controls, sideWheel: hasThumbWheel)
     }
 
     /// What of the settings found on the mouse differs from those on this object, in
@@ -197,6 +251,13 @@ final class Wheel {
         if hasThumbWheel {
             _ = try dev.call(featureThumbWheel, 2, [1, thumbInvert])  // diverted
         }
+        for button in controls {
+            if let message = divertMessage(button, wanted(button)) {
+                _ = try dev.call(featureControls, 3, message)
+                diverted[button] = wanted(button)
+            }
+        }
+        held = []
     }
 
     private func wheelMode() -> UInt8 {
@@ -288,10 +349,32 @@ final class Wheel {
                 return hires ? counts : counts * multiplier
             }
             if feature == thumbIndex && event == 0 && r.count >= 10 {
-                // The side wheel: how far it turned, signed, in the first two bytes.
-                // (It also reports a finger on it, and a tap, in a byte of flags
-                // further on: 2 and 4 while touched, 8 for a tap. Those aren't used.)
+                // The side wheel: how far it turned (signed, two bytes), a timestamp
+                // (two), whether a turn is under way, then flags, as seen on an MX
+                // Master 3S: 2 and 4 while a finger is on the wheel, 8 for a tap. A
+                // tap reads 06, then 0C as the finger lifts, then 00.
                 thumbCounts += Int(Int16(bitPattern: UInt16(r[4]) << 8 | UInt16(r[5])))
+                let tap = r[9] & 0x08 != 0
+                if tap && !tapped {
+                    presses += [(.tap, true), (.tap, false)]
+                }
+                tapped = tap
+                return nil
+            }
+            if feature == controlsIndex && event == 0 && r.count >= 12 {
+                // The diverted buttons that are down now: up to four control IDs.
+                var down: Set<Int> = []
+                for at in stride(from: 4, to: 12, by: 2) {
+                    let control = Int(r[at]) << 8 | Int(r[at + 1])
+                    if control != 0 { down.insert(control) }
+                }
+                for button in controls {
+                    guard let control = button.control else { continue }
+                    if down.contains(control) != held.contains(control) {
+                        presses.append((button, down.contains(control)))
+                    }
+                }
+                held = down
                 return nil
             }
             if feature == hiResIndex && event == 1 && (r[4] & 1 != 0) != ratchet {
@@ -318,6 +401,11 @@ final class Wheel {
         _ = try dev.call(featureHiResWheel, 2, [wheelMode() & ~modeDivert])
         if hasThumbWheel {
             _ = try dev.call(featureThumbWheel, 2, [0, thumbInvert])
+        }
+        for button in controls where diverted[button] == true {
+            if let message = divertMessage(button, false) {
+                _ = try dev.call(featureControls, 3, message)
+            }
         }
     }
 }

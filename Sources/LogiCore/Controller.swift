@@ -93,6 +93,7 @@ public final class Controller: @unchecked Sendable {
     private let poster: Poster
     private let screen: Density
     private let sideOutput: SideOutput
+    private let keys: KeyOutput
     private let edges: EdgeWatcher
     private let windows: WindowWatcher
     private let stop = StopFlag()
@@ -103,7 +104,9 @@ public final class Controller: @unchecked Sendable {
 
     public init(settings: Settings, poster: Poster, screen: Density = Screen(),
                 sideOutput: SideOutput = SystemSideOutput(), probe: PageProbe = AXPageProbe(),
-                windowProbe: WindowProbe = CGWindowProbe()) {
+                windowProbe: WindowProbe = CGWindowProbe(),
+                keys: KeyOutput = SystemKeys()) {
+        self.keys = keys
         self.settings = settings
         self.poster = poster
         self.screen = screen
@@ -245,9 +248,32 @@ public final class Controller: @unchecked Sendable {
                 settings.store.saveMouse(mouse.id, name: mouse.name, ["force": mouse.force])
                 print("# \(mouse.name): button pressed, ratchet \(engaged ? "on" : "off")")
             }
+            // The other buttons: each does what it has been given to.
+            for press in wheel.presses {
+                switch mouse.actions[press.button] ?? press.button.usual {
+                case .own, .nothing:
+                    break
+                case .ratchet:
+                    if press.down {
+                        mouse.force = mouse.force > 0 ? 0 : wheel.ratchetForce
+                        settings.store.saveMouse(mouse.id, name: mouse.name, ["force": mouse.force])
+                    }
+                case .side:
+                    if press.down {
+                        let modes = SideMode.allCases
+                        mouse.side = modes[((modes.firstIndex(of: mouse.side) ?? 0) + 1) % modes.count]
+                        settings.store.saveMouse(mouse.id, name: mouse.name, ["side": mouse.side.rawValue])
+                        print("# \(mouse.name): side wheel is now \(mouse.side.rawValue)")
+                    }
+                case .shortcut(let shortcut):
+                    keys.key(shortcut, down: press.down)
+                }
+            }
+            wheel.presses = []
             // The window's controls: pass a new setting on to the mouse, one at a time
             // and not on every pixel of a drag.
             let (force, hires, dpi) = (mouse.force, mouse.hires, mouse.dpi)
+            wheel.actions = mouse.actions
             if now - wheel.sent >= forcePause {
                 if wheel.resend && now - wheel.forceSent > 0.5 {
                     wheel.resend = false
@@ -258,10 +284,13 @@ public final class Controller: @unchecked Sendable {
                     try wheel.setHiRes(hires, now: now)
                 } else if dpi != wheel.dpi, let dpi, dpi != 0 {
                     try wheel.setDPI(dpi, now: now)
+                } else if let button = wheel.misdirected {
+                    try wheel.direct(button, now: now)
                 }
             }
             mouse.saving = wheel.saving(now: now)
                 || (mouse.force, mouse.hires, mouse.dpi) != (wheel.force, wheel.hires, wheel.dpi)
+                || wheel.misdirected != nil
             // Where the page is, for slowing the wheel at its ends: asked for while
             // the wheel turns.
             if settings.general.slowAtEnd {

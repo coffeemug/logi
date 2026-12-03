@@ -14,6 +14,7 @@ final class MousePage: ObservableObject, Identifiable {
     @Published var hires: Bool
     @Published var dpiAt: Double  // the place of the DPI in the mouse's list of them
     @Published var side: SideMode  // what the side wheel does
+    @Published var actions: [LogiCore.Button: Action]  // what each button does
     @Published var note = ""
     private var shownUntil = 0.0
     private let store: Store
@@ -27,6 +28,7 @@ final class MousePage: ObservableObject, Identifiable {
         hires = mouse.hires
         dpiAt = Double(mouse.dpi.flatMap { mouse.dpis.firstIndex(of: $0) } ?? 0)
         side = mouse.side
+        actions = mouse.actions
         forceChanged()
     }
 
@@ -82,9 +84,19 @@ final class MousePage: ObservableObject, Identifiable {
         }
     }
 
-    /// Show or clear the "Saving..." note, and keep up with the button behind the
-    /// wheel, which turns the ratchet on and off.
+    /// A button was given something to do. Whether its presses come to the app is
+    /// then set in the mouse; what it does is kept like the mouse's own settings.
+    func set(_ button: LogiCore.Button, _ action: Action) {
+        guard actions[button] != action else { return }
+        actions[button] = action
+        mouse.actions = actions
+        saving(["buttons": mouse.savedButtons])
+    }
+
+    /// Show or clear the "Saving..." note, and keep up with the buttons, which turn
+    /// the ratchet on and off and change what the side wheel does.
     func poll() {
+        if side != mouse.side { side = mouse.side }
         let text = mouse.saving || monotonic() < shownUntil ? "Saving\u{2026}" : ""
         if note != text { note = text }
         if forceValue != mouse.force { force = Double(mouse.force) }
@@ -452,6 +464,17 @@ struct GeneralView: View {
 struct MouseView: View {
     @ObservedObject var page: MousePage
 
+    /// The row that says what a button does.
+    private func row(_ button: LogiCore.Button) -> AnyView {
+        AnyView(Row(name: button.title) {
+            ActionPicker(button: button,
+                         choices: button.choices(sideWheel: page.mouse.hasSideWheel),
+                         action: page.actions[button] ?? button.usual) {
+                page.set(button, $0)
+            }
+        })
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Card(SliderRow(name: "Force", value: $page.force, range: 0...100,
@@ -466,8 +489,14 @@ struct MouseView: View {
                      .labelsHidden()
                      .fixedSize()
                  })
+            if !page.mouse.dpis.isEmpty {
+                Card(SliderRow(name: "DPI", value: $page.dpiAt,
+                               range: 0...Double(max(page.mouse.dpis.count - 1, 1)),
+                               text: String(page.dpiValue), changed: page.dpiChanged))
+            }
             if page.mouse.hasSideWheel {
-                Card(Row(name: "Side wheel") {
+                // What turning the side wheel does, and with it what a tap on it does.
+                Card(rows: [AnyView(Row(name: "Side wheel") {
                     Picker("", selection: Binding(get: { page.side },
                                                   set: { page.side = $0; page.sideChanged() })) {
                         ForEach(SideMode.allCases) { mode in
@@ -476,12 +505,12 @@ struct MouseView: View {
                     }
                     .labelsHidden()
                     .fixedSize()
-                })
+                })] + (page.mouse.buttons.contains(.tap) ? [row(.tap)] : []))
             }
-            if !page.mouse.dpis.isEmpty {
-                Card(SliderRow(name: "DPI", value: $page.dpiAt,
-                               range: 0...Double(max(page.mouse.dpis.count - 1, 1)),
-                               text: String(page.dpiValue), changed: page.dpiChanged))
+            // The buttons, in groups: those on the wheel, and those by the thumb.
+            ForEach([[LogiCore.Button.ratchet, .middle], [.thumb, .back, .forward]]
+                .map { $0.filter(page.mouse.buttons.contains) }.filter { !$0.isEmpty }, id: \.self) { group in
+                Card(rows: group.map(row))
             }
             Spacer(minLength: 0)
             Text(page.note)  // sits at the bottom of the page

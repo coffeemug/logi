@@ -282,6 +282,7 @@ public final class Mouse: @unchecked Sendable {
     public let tunable: Bool   // the force can be set; else the ratchet is on or off
     public let dpis: [Int]     // the DPI values allowed; none = can't be set
     public let hasSideWheel: Bool
+    public let buttons: [Button]  // the buttons it has that can be given something to do, as shown
     private let lock = NSLock()
     private var values: Values
 
@@ -290,6 +291,7 @@ public final class Mouse: @unchecked Sendable {
         var hires: Bool
         var dpi: Int?
         var side: SideMode
+        var actions: [Button: Action]
         var saving = false
     }
 
@@ -299,18 +301,22 @@ public final class Mouse: @unchecked Sendable {
         tunable = wheel.tunable
         dpis = wheel.dpis
         hasSideWheel = wheel.hasThumbWheel
-        values = Values(force: wheel.force, hires: wheel.hires, dpi: wheel.dpi, side: wheel.side)
+        buttons = wheel.controls
+        values = Values(force: wheel.force, hires: wheel.hires, dpi: wheel.dpi, side: wheel.side,
+                        actions: wheel.actions)
     }
 
     /// For tests and previews: a mouse that isn't there.
     public init(name: String, tunable: Bool, dpis: [Int], force: Int, hires: Bool, dpi: Int?,
-                side: SideMode? = nil) {
+                side: SideMode? = nil, buttons: [Button] = []) {
         self.name = name
         id = name
         self.tunable = tunable
         self.dpis = dpis
         hasSideWheel = side != nil
-        values = Values(force: force, hires: hires, dpi: dpi, side: side ?? .scroll)
+        self.buttons = buttons
+        values = Values(force: force, hires: hires, dpi: dpi, side: side ?? .scroll,
+                        actions: LogiCore.actions(saved: nil, for: buttons, sideWheel: side != nil))
     }
 
     private func get<T>(_ read: (Values) -> T) -> T {
@@ -344,6 +350,13 @@ public final class Mouse: @unchecked Sendable {
         get { get { $0.side } }
         set { set { $0.side = newValue } }
     }
+    /// What each of its buttons does.
+    public var actions: [Button: Action] {
+        get { get { $0.actions } }
+        set { set { $0.actions = newValue } }
+    }
+    /// The same, as kept in the settings file.
+    public var savedButtons: [String: Any] { savedActions(actions) }
     /// A change is on its way to the mouse.
     public var saving: Bool {
         get { get { $0.saving } }

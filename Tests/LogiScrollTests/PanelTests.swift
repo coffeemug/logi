@@ -11,10 +11,12 @@ final class PanelTests: XCTestCase {
         // An MX Master 3S: the ratchet is only on or off, and the DPI can be set.
         settings.attach(Mouse(name: "MX Master 3S", tunable: false,
                               dpis: Array(stride(from: 200, through: 8000, by: 50)),
-                              force: 100, hires: false, dpi: 1500, side: .volume))
+                              force: 100, hires: false, dpi: 1500, side: .volume,
+                              buttons: LogiCore.Button.allCases))
         // A mouse whose force can be set, and whose DPI can't.
         settings.attach(Mouse(name: "MX Anywhere 3S", tunable: true, dpis: [],
-                              force: 40, hires: true, dpi: nil))
+                              force: 40, hires: true, dpi: nil,
+                              buttons: [.ratchet, .middle, .back, .forward]))
         let model = PanelModel(settings: settings)
         model.start()
         return model
@@ -52,6 +54,30 @@ final class PanelTests: XCTestCase {
         master.side = .brightness
         master.sideChanged()
         XCTAssertEqual(master.mouse.side, .brightness)
+        master.mouse.side = .scroll  // changed by a button: the window keeps up
+        master.poll()
+        XCTAssertEqual(master.side, .scroll)
+
+        // The buttons: each starts with what is usual for it, and can be given
+        // something else to do, or a shortcut.
+        XCTAssertEqual(master.actions[.ratchet], .own)
+        XCTAssertEqual(master.actions[.thumb], .side)
+        XCTAssertEqual(master.actions[.tap], .nothing)
+        XCTAssertEqual(LogiCore.Button.thumb.title(.side), "Switch side wheel mode")
+        XCTAssertEqual(LogiCore.Button.back.title(.own), "Back")
+        XCTAssertFalse(LogiCore.Button.middle.choices(sideWheel: false).contains(.side))
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
+                                     timestamp: 0, windowNumber: 0, context: nil, characters: "K",
+                                     charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40)!
+        let shortcut = Shortcut(event)
+        XCTAssertEqual(shortcut.label, "\u{21E7}\u{2318}K")
+        XCTAssertEqual(shortcut.flags, 0x120000)
+        master.set(.middle, .shortcut(shortcut))
+        XCTAssertEqual(master.mouse.actions[.middle], .shortcut(shortcut))
+        XCTAssertEqual(LogiCore.Button.middle.title(master.actions[.middle]!), "\u{21E7}\u{2318}K")
+        let kept = master.mouse.savedButtons
+        XCTAssertEqual(kept["thumb"] as? String, "side")
+        XCTAssertEqual((kept["middle"] as? [String: Any])?["key"] as? Int, 40)
     }
 
     func testTheGeneralPageSetsTheSettings() {
