@@ -101,6 +101,10 @@ public final class Scroller {
     /// The pointer has left that window while the wheel spins: which way the wheel
     /// was turning then, and the counts it has turned back since. See stray().
     private var strayed: (up: Bool, back: Int)?
+    /// Told what happens at a page's end, in words, if set: for finding out why it
+    /// did what it did.
+    public var trace: ((String) -> Void)?
+    private var traced = Look.notAsked  // the look last told
     private var smooth = 0.0      // the smoothing in effect now (seconds); 0 = not yet worked out
     private var against = 0       // wheel counts now running against what is pending
     private var turned = 0.0      // and the pixels they came to
@@ -183,6 +187,10 @@ public final class Scroller {
         // (or no longer says).
         let quiet = now - lastWheel > endTimeout
         lastWheel = now
+        if let trace, look != traced {
+            traced = look
+            trace(String(format: "%.3f look %@", now, "\(look)"))
+        }
         if quiet {
             (home, strayed) = (nil, nil)  // a new spin: it scrolls the window it begins over
         }
@@ -198,9 +206,14 @@ public final class Scroller {
         let towards: PageEnd = pixels > 0 ? .top : .bottom  // up is positive
         if let end = slowed?.end {
             var free = quiet || !general.slowAtEnd
+            var why = quiet ? "the wheel had stopped" : "the setting is off"
             switch look {
-            case .cantTell: free = true
-            case .at(let ends): free = free || !ends.contains(end)
+            case .cantTell:
+                if !free { why = "the page no longer says where it is" }
+                free = true
+            case .at(let ends):
+                if !free && !ends.contains(end) { why = "the page left that end" }
+                free = free || !ends.contains(end)
             case .notAsked: break
             }
             let share = share
@@ -212,7 +225,7 @@ public final class Scroller {
                     // still owed the old way is dropped. The way back is a scroll
                     // of its own: one that was pushing a page into its end isn't
                     // always let turn round (Finder, at the bottom, doesn't).
-                    (free, pixels) = (true, backed)
+                    (free, pixels, why) = (true, backed, "the wheel turned back")
                     (pending, carry) = (0.0, 0.0)
                     if active {
                         poster.post(pixels: 0, phase: .ended, horizontal: false)
@@ -227,9 +240,13 @@ public final class Scroller {
                 slowed?.pushed += abs(pixels)
             }
             if free {
+                trace?(String(format: "%.3f let go of the \(end): %@ (stretched %.0f px, snapped: \(slowed?.snapped == true))",
+                              now, why, slowed?.pushed ?? 0))
                 (slowed, back, backed) = (nil, 0, 0.0)
             } else if share < snapAt {
                 if slowed?.snapped == false {
+                    trace?(String(format: "%.3f snapped back at the \(end), stretched %.0f px, page speed %.0f mm/s",
+                                  now, slowed?.pushed ?? 0, pageSpeed(general)))
                     // Snapped back: the scroll ends now, and what the smoothing
                     // still owed the page is dropped.
                     slowed?.snapped = true
@@ -268,6 +285,8 @@ public final class Scroller {
         if slowed == nil, general.slowAtEnd, let heading, case .at(let ends) = look,
            ends.contains(heading) {
             (slowed, back, backed) = ((heading, 0.0, false), 0, 0.0)
+            trace?(String(format: "%.3f found at the \(heading): stretching, page speed %.0f mm/s", now,
+                          pageSpeed(general)))
         }
     }
 

@@ -216,6 +216,9 @@ public final class Controller: @unchecked Sendable {
                 ? SideWheel(output: sideOutput, poster: poster, screen: screen, settings: settings,
                             sign: sign, perTurn: wheel.thumbPerTurn,
                             diameterMM: wheel.sideDiameterMM) : nil
+            if ProcessInfo.processInfo.environment["LOGI_TRACE"] != nil {
+                scroller.trace = { print("# edge: \($0)") }
+            }
             try pump(wheel, scroller, mouse, side)
             release(wheel)  // stopped: hand the wheel back
         } catch {
