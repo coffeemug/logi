@@ -38,7 +38,14 @@ public final class SystemSideOutput: SideOutput {
     /// A press of a media key, held with option and shift: those make the step a
     /// quarter of the usual one. The system shows its own volume or brightness
     /// display, as for the real key.
+    ///
+    /// But for the brightness with a monitor plugged in: those keys change the
+    /// laptop's own display, so the monitor's brightness is set directly.
     public func key(_ key: MediaKey) {
+        if key == .brightnessUp || key == .brightnessDown, let monitor = MonitorBrightness.monitor(),
+           MonitorBrightness.step(monitor, up: key == .brightnessUp) {
+            return
+        }
         for down in [true, false] {
             for event in SystemSideOutput.keyEvents(key, down: down) {
                 event.post(tap: .cghidEventTap)
