@@ -1,6 +1,8 @@
 
 A native MacOS app (written in Swift) to control logitech MX Master 3.
 
+<img src="logiscroll.png" alt="The LogiScroll settings window" width="600">
+
 I wanted to use MX Master 3 on my Mac, and bumped into two problems.
 First, logitech software is bloatware. Second and more importantly,
 I'm used to wonderful inertia scrolling from the iphone/trackpad, and
