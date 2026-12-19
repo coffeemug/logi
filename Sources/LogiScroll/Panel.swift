@@ -282,11 +282,11 @@ final class PanelModel: ObservableObject {
             if picked != PanelModel.generalPage && !mice.contains(where: { $0.id == picked }) {
                 picked = PanelModel.generalPage
             }
+            syncSummary()
         }
         for page in mice {
             page.poll()
         }
-        syncSummary()
         let f = settings.figures
         let text = "\(settings.active ?? "no mouse has scrolled yet")\n"
             + String(format: "wheel speed    %5.1f rot/s\n", f.speed)
