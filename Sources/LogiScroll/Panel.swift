@@ -127,12 +127,21 @@ final class PanelModel: ObservableObject {
     @Published var stats = ""
     @Published var mice: [MousePage] = []  // in name order
     @Published var picked = PanelModel.generalPage
+    @Published var isOn: Bool
+    @Published var summary: String
+    private let onToggle: ((Bool) -> Void)?
+    private let summaryProvider: (() -> String)?
     private var last: General  // the values last shown; what differs later gets saved
     private var version = -1   // the list of mice the window shows
     private var timer: Timer?
 
-    init(settings: LogiCore.Settings) {
+    init(settings: LogiCore.Settings, isOn: Bool = true,
+         summary: (() -> String)? = nil, onToggle: ((Bool) -> Void)? = nil) {
         self.settings = settings
+        self.isOn = isOn
+        self.summaryProvider = summary
+        self.onToggle = onToggle
+        self.summary = summary?() ?? PanelModel.fallbackSummary(isOn: isOn, settings: settings)
         let general = settings.general
         ratio = general.ratio
         smooth = general.smooth
@@ -152,7 +161,7 @@ final class PanelModel: ObservableObject {
         last = general
     }
 
-    /// Keep up with the controller, while the window is open.
+    /// Keep up with the controller, while the popover is open.
     func start() {
         stop()
         last = apply()
@@ -165,6 +174,31 @@ final class PanelModel: ObservableObject {
     func stop() {
         timer?.invalidate()
         timer = nil
+    }
+
+    func setOn(_ on: Bool) {
+        guard isOn != on else { return }
+        isOn = on
+        onToggle?(on)
+        syncSummary()
+    }
+
+    func syncStatus(isOn: Bool? = nil) {
+        if let isOn, self.isOn != isOn {
+            self.isOn = isOn
+        }
+        syncSummary()
+    }
+
+    private func syncSummary() {
+        let next = summaryProvider?() ?? PanelModel.fallbackSummary(isOn: isOn, settings: settings)
+        if summary != next { summary = next }
+    }
+
+    private static func fallbackSummary(isOn: Bool, settings: LogiCore.Settings) -> String {
+        if !isOn { return "Off" }
+        let names = settings.mice.mice.keys.sorted()
+        return names.isEmpty ? "Looking for mice\u{2026}" : names.joined(separator: ", ")
     }
 
     /// What the General page says, as settings.
@@ -252,6 +286,7 @@ final class PanelModel: ObservableObject {
         for page in mice {
             page.poll()
         }
+        syncSummary()
         let f = settings.figures
         let text = "\(settings.active ?? "no mouse has scrolled yet")\n"
             + String(format: "wheel speed    %5.1f rot/s\n", f.speed)
@@ -266,19 +301,6 @@ final class PanelModel: ObservableObject {
 }
 
 // ---------------------------------------------------------------- views
-
-/// The translucent material the system uses for a window's sidebar.
-struct SidebarMaterial: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .sidebar
-        view.blendingMode = .behindWindow
-        view.state = .followsWindowActiveState
-        return view
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
-}
 
 /// A group of settings, as System Settings shows them: rows on a rounded, faintly
 /// tinted ground, with a hairline between one row and the next.
@@ -521,89 +543,117 @@ struct MouseView: View {
     }
 }
 
-/// An entry in the list down the left.
-struct PageItem: View {
+/// A tab pill in the popover's page switcher.
+struct PageTab: View {
     let name: String
     let picked: Bool
     let pick: () -> Void
 
+    private var icon: String {
+        name == PanelModel.generalPage ? "gearshape.fill" : "computermouse.fill"
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
-            PageIcon(page: name)
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .medium))
             Text(name)
+                .font(.system(size: 12, weight: .medium))
                 .lineLimit(1)
-            Spacer(minLength: 0)
         }
         .foregroundColor(picked ? .white : .primary)
-        .padding(.horizontal, 7)
+        .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
-            .fill(picked ? Color(nsColor: .selectedContentBackgroundColor) : .clear))
+            .fill(picked ? Color(nsColor: .selectedContentBackgroundColor)
+                         : Color.primary.opacity(0.06)))
         .contentShape(Rectangle())
         .onTapGesture(perform: pick)
     }
 }
 
 struct PanelView: View {
-    static let height: CGFloat = 600  // the window's; a list or a page longer than that scrolls
+    static let width: CGFloat = 460
+    static let height: CGFloat = 600
 
     @ObservedObject var model: PanelModel
+    var quit: () -> Void = { NSApp.terminate(nil) }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 0) {
-            // General, a gap, then the mice in name order. With many mice, it scrolls.
-            ScrollView(.vertical) {
+        VStack(alignment: .leading, spacing: 0) {
+            // Header: app name, live status, and master on/off switch.
+            HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    PageItem(name: PanelModel.generalPage, picked: model.picked == PanelModel.generalPage) {
+                    Text("logi scroll")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(model.summary)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(get: { model.isOn }, set: { model.setOn($0) }))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            // Page switcher: General, then each connected mouse in name order.
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    PageTab(name: PanelModel.generalPage, picked: model.picked == PanelModel.generalPage) {
                         model.picked = PanelModel.generalPage
                     }
-                    .padding(.bottom, 12)
                     ForEach(model.mice) { page in
-                        PageItem(name: page.id, picked: model.picked == page.id) {
+                        PageTab(name: page.id, picked: model.picked == page.id) {
                             model.picked = page.id
                         }
                     }
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 16)
                 .padding(.bottom, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.top, 44)  // below the window's close and minimise buttons
-            .frame(width: 210)
-            .frame(maxHeight: .infinity, alignment: .top)
-            .background(SidebarMaterial())
+
             Divider()
-            // The page: its name, then its settings, on a lighter ground than the list.
-            // The name stays where it is, and the settings scroll under it if they are
-            // longer than the window.
-            VStack(alignment: .leading, spacing: 0) {
-                Text(model.picked)  // level with the window's buttons
-                    .font(.system(size: 15, weight: .semibold))
-                    .padding(.leading, 24)
-                    .padding(.top, 13)
-                    .padding(.bottom, 12)
-                ScrollView(.vertical) {
-                    Group {
-                        if let page = model.mice.first(where: { $0.id == model.picked }) {
-                            MouseView(page: page)
-                        } else {
-                            GeneralView(model: model)
-                        }
+
+            // Settings page: scrolls when taller than the popover.
+            ScrollView(.vertical) {
+                Group {
+                    if let page = model.mice.first(where: { $0.id == model.picked }) {
+                        MouseView(page: page)
+                    } else {
+                        GeneralView(model: model)
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 4)
-                    .padding(.bottom, 18)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 16)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .frame(width: 460)
             .frame(maxHeight: .infinity, alignment: .top)
-            .background(Color(nsColor: .controlBackgroundColor))
+
+            Divider()
+
+            // Footer: Quit.
+            HStack {
+                Spacer()
+                SwiftUI.Button(action: quit) {
+                    HStack(spacing: 6) {
+                        Text("Quit")
+                        Text("\u{2318}Q")
+                            .foregroundColor(.secondary)
+                    }
+                    .font(.system(size: 12))
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("q", modifiers: .command)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
         }
-        // As wide as its contents, and of a set height: both grounds reach the window's
-        // top edge, under where its title bar would be, and its bottom.
-        .fixedSize(horizontal: true, vertical: false)
-        .frame(height: PanelView.height)
-        .ignoresSafeArea()
+        .frame(width: PanelView.width, height: PanelView.height)
     }
 }
