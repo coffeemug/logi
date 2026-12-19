@@ -8,6 +8,19 @@ let modeDivert: UInt8 = 0x01, modeHiRes: UInt8 = 0x02, modeInvert: UInt8 = 0x04
 let freeSpin: UInt8 = 1, ratcheted: UInt8 = 2
 let smartShiftOff: UInt8 = 0xFF  // auto-disengage threshold meaning "never switch"
 
+/// Multiplier, ratchets per rotation and wheel diameter (mm) from a 0x2121
+/// getWheelCapability reply. Older mice (such as the MX Master 2S) only populate the
+/// first two bytes and leave ratchets and diameter at 0.
+func wheelGeometry(caps: [UInt8]) -> (multiplier: Int, ratchets: Int, diameterMM: Int) {
+    let rawMultiplier = caps.count > 0 ? Int(caps[0]) : 0
+    let rawRatchets = caps.count > 2 ? Int(caps[2]) : 0
+    let rawDiameter = caps.count > 3 ? Int(caps[3]) : 0
+    let multiplier = rawMultiplier > 0 ? rawMultiplier : 1
+    let ratchets = rawRatchets > 0 ? rawRatchets : 24  // 0 = not reported; 24 is a standard MX wheel
+    let diameterMM = rawDiameter > 0 ? rawDiameter : 24  // 0 = not reported; 24 is the MX Master wheel
+    return (multiplier, ratchets, diameterMM)
+}
+
 /// Owns the mouse's wheel configuration for the lifetime of a connection.
 final class Wheel {
     let dev: Device
@@ -82,10 +95,11 @@ final class Wheel {
         tunable = try smart == featureSmartShiftEnhanced && dev.call(smart, 0)[0] & 1 != 0
         wirelessIndex = try dev.feature(featureWirelessStatus)
         let caps = try dev.call(featureHiResWheel, 0)
-        multiplier = Int(caps[0])
-        ratchets = Int(caps[2])
+        let geometry = wheelGeometry(caps: caps)
+        multiplier = geometry.multiplier
+        ratchets = geometry.ratchets
         countsPerRotation = multiplier * ratchets
-        diameterMM = caps[3] != 0 ? Int(caps[3]) : 24  // 0 = not reported; 24 is the MX Master 3S wheel
+        diameterMM = geometry.diameterMM
         circumferenceMM = Double.pi * Double(diameterMM)
         // The unit ID: four bytes that are this one mouse's own. Its settings are kept
         // under it. A mouse that won't say goes by its name.

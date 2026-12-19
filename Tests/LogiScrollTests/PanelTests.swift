@@ -142,8 +142,7 @@ final class PanelTests: XCTestCase {
         XCTAssertEqual(model.gainText(model.away), "\u{00d7}3.2")
     }
 
-    /// Photographs the settings window as the app shows it, title bar and all, into
-    /// LOGI_SHOTS, if that is set. It is put on the screen for a moment to do it.
+    /// Photographs the popover panel as the app shows it, into LOGI_SHOTS, if that is set.
     func testTheWindowAsShown() throws {
         guard let folder = ProcessInfo.processInfo.environment["LOGI_SHOTS"] else {
             throw XCTSkip("set LOGI_SHOTS to a folder to photograph the window into")
@@ -152,9 +151,7 @@ final class PanelTests: XCTestCase {
         let host = NSHostingController(rootView: PanelView(model: model()))
         host.sizingOptions = .preferredContentSize
         let window = NSWindow(contentViewController: host)
-        window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
+        window.styleMask = [.borderless]
         window.setFrameOrigin(NSPoint(x: 60, y: 200))
         window.orderFrontRegardless()
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.6))
@@ -166,19 +163,30 @@ final class PanelTests: XCTestCase {
         window.close()
     }
 
-    /// Draws each page into LOGI_SHOTS, if that is set, to be looked at; and the menu's
-    /// first row.
-    func testPagesDraw() throws {
-        let row = SwitchRow()
-        row.show(on: true, summary: "MX Master 3S")
-        row.layoutSubtreeIfNeeded()
-        let rowImage = try XCTUnwrap(row.bitmapImageRepForCachingDisplay(in: row.bounds))
-        row.cacheDisplay(in: row.bounds, to: rowImage)
-        if let folder = ProcessInfo.processInfo.environment["LOGI_SHOTS"] {
-            try rowImage.representation(using: .png, properties: [:])?
-                .write(to: URL(fileURLWithPath: folder).appendingPathComponent("menu row.png"))
-        }
+    /// Toggling interception from the popover header updates the summary and invokes the callback.
+    func testPopoverToggleAndSummary() {
+        let settings = LogiCore.Settings()
+        settings.attach(Mouse(name: "MX Master 2S", tunable: false, dpis: [1000],
+                              force: 100, hires: true, dpi: 1000, side: .scroll,
+                              buttons: [.ratchet, .middle]))
+        var toggled: [Bool] = []
+        let model = PanelModel(settings: settings, isOn: true, onToggle: { toggled.append($0) })
+        model.start()
+        XCTAssertTrue(model.isOn)
+        XCTAssertEqual(model.summary, "MX Master 2S")
+        model.setOn(false)
+        XCTAssertFalse(model.isOn)
+        XCTAssertEqual(model.summary, "Off")
+        XCTAssertEqual(toggled, [false])
+        model.setOn(true)
+        XCTAssertTrue(model.isOn)
+        XCTAssertEqual(model.summary, "MX Master 2S")
+        XCTAssertEqual(toggled, [false, true])
+        model.stop()
+    }
 
+    /// Draws each page into LOGI_SHOTS, if that is set, to be looked at.
+    func testPagesDraw() throws {
         // The window that asks for the permission.
         for (name, given) in [("permission", false), ("permission, given", true)] {
             let permissions = Permissions()

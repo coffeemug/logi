@@ -38,8 +38,8 @@ public final class ScrollPoster: Poster {
         // The second wheel is the sideways one.
         guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
                                   wheelCount: horizontal ? 2 : 1,
-                                  wheel1: horizontal ? 0 : Int32(pixels),
-                                  wheel2: horizontal ? Int32(pixels) : 0, wheel3: 0) else { return }
+                                  wheel1: horizontal ? 0 : Int32(clamping: pixels),
+                                  wheel2: horizontal ? Int32(clamping: pixels) : 0, wheel3: 0) else { return }
         event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
         event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
         // Carry held modifiers so cmd/ctrl/shift + scroll keep working.
@@ -70,8 +70,9 @@ public final class Screen: Density {
             }
         }
         let widthMM = CGDisplayScreenSize(display).width
-        if widthMM <= 0 { return Screen.fallback }
-        return Double(CGDisplayPixelsWide(display)) / Double(widthMM)
+        guard widthMM > 0 else { return Screen.fallback }
+        let density = Double(CGDisplayPixelsWide(display)) / Double(widthMM)
+        return density.isFinite && density > 0 ? density : Screen.fallback
     }
 }
 
@@ -116,8 +117,9 @@ public final class Scroller {
     public init(poster: Poster, screen: Density, mmPerCount: Double, settings: Settings, sign: Int) {
         self.poster = poster
         self.screen = screen
-        self.mmPerCount = mmPerCount
-        self.pointsPerMM = screen.pointsPerMM()
+        self.mmPerCount = mmPerCount.isFinite && mmPerCount > 0 ? mmPerCount : 0
+        let density = screen.pointsPerMM()
+        self.pointsPerMM = density.isFinite && density > 0 ? density : Screen.fallback
         self.settings = settings
         self.sign = Double(sign)
     }
@@ -166,7 +168,8 @@ public final class Scroller {
     public func wheel(_ counts: Int, now: Double) {
         if !busy {
             // New gesture: the pointer may have moved to a display of another density.
-            pointsPerMM = screen.pointsPerMM()
+            let density = screen.pointsPerMM()
+            pointsPerMM = density.isFinite && density > 0 ? density : Screen.fallback
         }
         let general = settings.general
         let sign = general.invert ? -self.sign : self.sign
@@ -337,7 +340,11 @@ public final class Scroller {
         }
         pending -= out
         carry += out
-        let pixels = Int(carry)  // towards zero
+        if !pending.isFinite || !carry.isFinite {
+            (pending, carry) = (0.0, 0.0)
+        }
+        let clamped = min(max(carry, Double(Int32.min)), Double(Int32.max))
+        let pixels = Int(clamped)  // towards zero
         carry -= Double(pixels)
         if pixels != 0 {
             poster.post(pixels: pixels, phase: active ? .changed : .began, horizontal: false)

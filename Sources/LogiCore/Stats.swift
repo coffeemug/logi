@@ -76,7 +76,7 @@ public final class Stats {
     private var began = 0.0, last = 0.0
 
     public init(countsPerRotation: Int) {
-        self.countsPerRotation = Double(countsPerRotation)
+        self.countsPerRotation = Double(max(countsPerRotation, 1))
     }
 
     public var speed: Double { figures.speed }

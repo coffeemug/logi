@@ -431,4 +431,38 @@ final class ReplayTests: XCTestCase {
         XCTAssertEqual(kept["name"] as? String, "MX Master 3S")
         XCTAssertNil(store.mouse("another"))
     }
+
+    /// Older mice (e.g. MX Master 2S) only populate the first two bytes of 0x2121
+    /// getWheelCapability and report 0 for ratchets and diameter; falling back keeps
+    /// countsPerRotation non-zero and avoids dividing by zero.
+    func testWheelGeometryFallbacks() {
+        let master2S = wheelGeometry(caps: [8, 0x0E, 0, 0])
+        XCTAssertEqual(master2S.multiplier, 8)
+        XCTAssertEqual(master2S.ratchets, 24)
+        XCTAssertEqual(master2S.diameterMM, 24)
+
+        let master3S = wheelGeometry(caps: [8, 0x0E, 24, 24])
+        XCTAssertEqual(master3S.multiplier, 8)
+        XCTAssertEqual(master3S.ratchets, 24)
+        XCTAssertEqual(master3S.diameterMM, 24)
+
+        let empty = wheelGeometry(caps: [])
+        XCTAssertEqual(empty.multiplier, 1)
+        XCTAssertEqual(empty.ratchets, 24)
+        XCTAssertEqual(empty.diameterMM, 24)
+    }
+
+    /// Non-finite mmPerCount or display density must not crash Scroller.tick or Stats.
+    func testNonFiniteScrollDoesNotTrap() {
+        let settings = Settings()
+        let recorder = Recorder()
+        let scroller = Scroller(poster: recorder, screen: Fixed(density: .infinity),
+                                mmPerCount: .infinity, settings: settings, sign: 1)
+        let pump = Pump(scroller: scroller, countsPerRotation: 0)
+        pump.step(5, now: 0.01)
+        pump.step(nil, now: 0.03)
+        pump.step(nil, now: 0.20)
+        XCTAssertTrue(pump.stats.speed.isFinite)
+        XCTAssertEqual(recorder.posts.count, 0)
+    }
 }

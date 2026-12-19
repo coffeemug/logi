@@ -16,11 +16,10 @@
 // and the pointer's DPI, where the mouse has them. Those are kept in the mouse
 // itself: they are read from it when it is found, and a change is sent to it.
 //
-// The app lives in the menu bar. Its menu has a switch that turns the
-// interception of the wheels on and off, a row that opens the settings window,
-// and Quit. The window shows the general settings and live wheel statistics, and
-// a page for each connected mouse. The general settings are kept in
-// ~/.config/logi/scroll.json, and a change made in the window is saved there at
+// The app lives in the menu bar. Clicking its icon opens a popover with the
+// interception switch, the general settings and live wheel statistics, a tab for
+// each connected mouse, and Quit. The general settings are kept in
+// ~/.config/logi/scroll.json, and a change made in the popover is saved there at
 // once.
 //
 // Starting the app while it is already running does nothing.
@@ -43,7 +42,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var interception: Interception?
     private var menu: StatusMenu?
     private var model: PanelModel?
-    private var window: NSWindow?
     private var permissions: Permissions?  // while they are being asked for
     private var asking: NSWindow?          // and the window that asks
     private var signals: [DispatchSourceSignal] = []
@@ -107,39 +105,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let interception = Interception(settings: settings, poster: ScrollPoster())
         self.interception = interception
-        model = PanelModel(settings: settings)
-        menu = StatusMenu(interception: interception) { [weak self] in self?.openWindow() }
+        let model = PanelModel(settings: settings,
+                               isOn: true,
+                               summary: { [weak interception] in interception?.summary ?? "" },
+                               onToggle: { [weak self] on in
+                                   self?.interception?.set(on)
+                                   self?.menu?.refresh()
+                               })
+        self.model = model
         interception.set(true)
+        menu = StatusMenu(interception: interception, model: model)
         menu?.refresh()
-        if optionsPlusRunning() {  // the menu says so too
+        if optionsPlusRunning() {  // the popover header says so too
             logWarning("warning: Logi Options+ is running. It also receives the diverted wheel "
                        + "reports and posts its own scroll events (double scrolling), and may "
                        + "reset the wheel mode. Quit it while this runs.")
         }
-    }
-
-    /// Show the settings window, making it the first time.
-    private func openWindow() {
-        guard let model else { return }
-        if window == nil {
-            let host = NSHostingController(rootView: PanelView(model: model))
-            host.sizingOptions = .preferredContentSize  // the window is as big as its contents
-            let window = NSWindow(contentViewController: host)
-            window.title = "logi scroll"
-            // As System Settings has it: no bar of its own across the top. The list
-            // and the page run to the top edge, with the close and minimise buttons
-            // over the list.
-            window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
-            window.titlebarAppearsTransparent = true
-            window.titleVisibility = .hidden
-            window.isMovableByWindowBackground = true
-            window.isReleasedWhenClosed = false
-            window.delegate = self
-            window.center()
-            self.window = window
-        }
-        model.start()
-        if let window { show(window) }
     }
 
     /// Bring a window up. While one is showing the app is an ordinary one, in the
@@ -167,7 +148,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApp.terminate(nil)
             return
         }
-        model?.stop()  // nothing to keep up to date while the window is shut
         leaveDockIfNoWindows()
     }
 
